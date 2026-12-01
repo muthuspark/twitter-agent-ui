@@ -27,6 +27,7 @@ from app.growth import GrowthValidationError, extract_tweet_candidates
 from app.storage import GrowthStore
 from app.interests import collect_interest_context
 from app.feed import fetch_feed_page
+from app import twitter_auth
 from app.trends import ResearchError, fetch_trending_research
 from app import reddit_cli
 from app.prospect_search import status as prospect_search_status
@@ -72,6 +73,34 @@ class ArticleRequest(BaseModel):
 
 class RefinePostRequest(BaseModel):
     post_text: str
+
+
+class TwitterCredentialsRequest(BaseModel):
+    auth_token: str
+    ct0: str
+
+
+@app.get("/api/settings/twitter-auth")
+def twitter_auth_status():
+    return {"ok": True, **twitter_auth.status()}
+
+
+@app.put("/api/settings/twitter-auth")
+def update_twitter_auth(request: TwitterCredentialsRequest):
+    auth_token = request.auth_token.strip()
+    ct0 = request.ct0.strip()
+    if not auth_token or not ct0:
+        raise HTTPException(status_code=422, detail="Enter both X cookie values.")
+    if len(auth_token) > 4096 or len(ct0) > 4096:
+        raise HTTPException(status_code=422, detail="Cookie values are too long.")
+    twitter_auth.save(auth_token, ct0)
+    return {"ok": True, **twitter_auth.status()}
+
+
+@app.delete("/api/settings/twitter-auth")
+def delete_twitter_auth():
+    twitter_auth.clear()
+    return {"ok": True, **twitter_auth.status()}
 
 
 @app.post("/api/posts/refine")

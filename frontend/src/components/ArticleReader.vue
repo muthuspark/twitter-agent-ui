@@ -119,14 +119,14 @@ onUnmounted(() => {
       <h2 id="reader-page-title" class="sr-only">Articles</h2>
       <div class="reader-toolbar">
         <form class="reader-form" @submit.prevent="load">
-          <label for="article-url" class="sr-only">X article post link</label>
+          <label for="article-url" class="sr-only">Article link</label>
           <input
             id="article-url"
             v-model="url"
             type="url"
             inputmode="url"
             required
-            placeholder="https://x.com/username/status/123"
+            placeholder="Paste an X post or any web article link"
             autocomplete="off"
             :aria-describedby="error ? 'article-error' : undefined"
           />
@@ -155,14 +155,14 @@ onUnmounted(() => {
       <p class="sr-only" role="status" aria-live="polite">
         {{
           loading
-            ? "Fetching the full article from X."
+            ? "Fetching and extracting the article."
             : article
               ? `Article ready: ${article.title}`
               : ""
         }}
       </p>
       <p v-if="loading" class="reader-status">
-        Fetching the full article from X…
+        Fetching and extracting the article…
       </p>
     </section>
     <p v-if="!article && !loading && !error" class="reader-empty">

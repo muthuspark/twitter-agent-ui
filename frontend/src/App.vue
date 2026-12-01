@@ -39,6 +39,11 @@ const views = [
     ),
   },
   {
+    id: "settings",
+    label: "Settings",
+    component: defineAsyncComponent(() => import("./components/Settings.vue")),
+  },
+  {
     id: "articleReader",
     label: "Articles",
     component: defineAsyncComponent(

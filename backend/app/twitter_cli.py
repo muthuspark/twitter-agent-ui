@@ -122,8 +122,13 @@ def _parse_cli_response(completed: subprocess.CompletedProcess) -> Any:
 
 def _run_json_command(command: list[str], timeout: int = 25) -> CliResult:
     try:
+        from app.twitter_auth import cli_environment
+
+        environment = os.environ.copy()
+        environment.update(cli_environment())
         completed = subprocess.run(
             command,
+            env=environment,
             capture_output=True,
             text=True,
             timeout=timeout,

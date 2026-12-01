@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 from app.twitter_cli import CliExecutionError, CliNotFoundError, CliTimeoutError, InvalidCliOutputError
+from app.twitter_auth import cli_environment
 
 
 def cli_python_command() -> list[str]:
@@ -42,12 +43,22 @@ def fetch_feed_page(cursor: str | None = None, limit: int = 20, *, tweet_id: str
         completed = subprocess.run(
             command, input=json.dumps(request),
             capture_output=True, text=True, timeout=45, check=False,
+            env={**os.environ, **cli_environment()},
         )
     except FileNotFoundError as exc:
         raise CliNotFoundError("The twitter CLI Python interpreter was not found") from exc
     except subprocess.TimeoutExpired as exc:
         raise CliTimeoutError(f"Loading your {label} timed out. Try again.") from exc
     if completed.returncode:
+        try:
+            cli_error = json.loads(completed.stdout).get("error", "")
+        except (json.JSONDecodeError, AttributeError):
+            cli_error = ""
+        if "HTTP 401" in cli_error or "expired or invalid" in cli_error.lower():
+            raise CliExecutionError(
+                "X rejected the saved session cookies (HTTP 401). Copy the current "
+                "auth_token and ct0 from a signed-in x.com session, save them in Settings, and retry."
+            )
         raise CliExecutionError(f"Unable to load your {label}. Check your CLI sign-in and try again.")
     try:
         page = json.loads(completed.stdout)

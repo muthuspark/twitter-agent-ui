@@ -2,11 +2,20 @@
 
 import math
 import json
+import html
 import re
+import ipaddress
+import ssl
+import socket
 import subprocess
+from bs4 import BeautifulSoup
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+import httpx
+import truststore
+from readability import Document
+from markdownify import markdownify
 from app.feed import cli_python_command
 from app.twitter_cli import CliExecutionError, CliNotFoundError, CliTimeoutError, InvalidCliOutputError
 
@@ -17,6 +26,117 @@ class ArticleLinkError(ValueError):
 
 class ArticleContentError(ValueError):
     pass
+
+
+def _web_url(value: str) -> str:
+    """Validate a public web URL before fetching it (including redirect targets)."""
+    try:
+        parsed = urlsplit(value.strip())
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password
+                or parsed.port not in {None, 80, 443}):
+            raise ValueError()
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)}
+        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+            raise ValueError()
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, ""))
+    except (ValueError, TypeError, AttributeError, OSError):
+        raise ArticleLinkError("Enter a public http or https article link.") from None
+
+
+def _structured_article(html: bytes):
+    """Use publisher Article JSON-LD when available; it avoids sidebar text in extraction."""
+    soup = BeautifulSoup(html, "html.parser")
+    found = []
+
+    def visit(value):
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            kind = value.get("@type", "")
+            types = kind if isinstance(kind, list) else [kind]
+            if any(str(item).lower() in {"article", "newsarticle", "blogposting", "report"} for item in types):
+                body = value.get("articleBody")
+                if isinstance(body, str) and len(body.strip()) > 200:
+                    author = value.get("author") or {}
+                    if isinstance(author, list):
+                        author = author[0] if author else {}
+                    author_name = author.get("name", "") if isinstance(author, dict) else str(author)
+                    found.append((value.get("headline") or value.get("name") or "", body.strip(), author_name,
+                                  value.get("datePublished") or ""))
+            for item in value.values():
+                visit(item)
+
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            visit(json.loads(script.string or script.get_text()))
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return found[0] if found else ("", "", "", "")
+
+
+def fetch_web_article(value: str):
+    """Fetch and extract a public web article, following only validated redirects."""
+    url = _web_url(value)
+    try:
+        # Some publisher CDNs reject explicitly identified bots with a 403.
+        # Use ordinary browser request headers, then still extract only the main article.
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        with httpx.Client(timeout=httpx.Timeout(15, connect=5), headers=headers,
+                           verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)) as client:
+            for _ in range(6):
+                with client.stream("GET", url, follow_redirects=False) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ArticleContentError("This page redirected without a destination.")
+                        url = _web_url(urljoin(url, location))
+                        continue
+                    response.raise_for_status()
+                    if "html" not in response.headers.get("content-type", "").lower():
+                        raise ArticleContentError("That link did not return an HTML article page.")
+                    chunks, size = [], 0
+                    for chunk in response.iter_bytes():
+                        size += len(chunk)
+                        if size > 5_000_000:
+                            raise ArticleContentError("This article page is too large to load.")
+                        chunks.append(chunk)
+                    page = b"".join(chunks)
+                    document = Document(page, url=url)
+                    structured_title, structured_body, author_name, published_at = _structured_article(page)
+                    title = html.unescape((structured_title or document.title()).strip())
+                    soup = BeautifulSoup(page, "html.parser")
+                    article_html = next((soup.select_one(selector) for selector in (
+                        '[itemprop="articleBody"]', ".post-content", ".article-body",
+                        ".article-content", ".entry-content",
+                    ) if soup.select_one(selector)), None)
+                    if article_html:
+                        for node in article_html.select("script, style, iframe, button, .ie-mobile-ad-carousel, .ad-bg-container, [class*='advert'], [id*='advert']"):
+                            node.decompose()
+                        for node in article_html.find_all(string=lambda value: value and value.strip().lower() == "advertisement"):
+                            if node.parent:
+                                node.parent.decompose()
+                        content = markdownify(str(article_html), heading_style="ATX", strip=["script", "style", "button"]).strip()
+                    else:
+                        content = ""
+                    if not content:
+                        content = html.unescape(structured_body) if structured_body else markdownify(document.summary(), heading_style="ATX", strip=["script", "style", "button"]).strip()
+                    if not title or not content:
+                        raise ArticleContentError("Could not extract readable article text from this page.")
+                    words = len(re.findall(r"\S+", content))
+                    return {"id": url, "source_url": url, "title": title, "markdown": content,
+                            "author_name": author_name, "author_handle": "", "published_at": published_at,
+                            "word_count": words, "reading_minutes": max(1, math.ceil(words / 220))}
+            raise ArticleContentError("This page redirected too many times.")
+    except ArticleContentError:
+        raise
+    except (httpx.HTTPError, UnicodeError, ValueError) as exc:
+        raise ArticleContentError("Could not fetch this article page. It may block automated access; try another link.") from exc
 
 
 def parse_article_link(value: str) -> tuple[str, str]:
@@ -143,7 +263,16 @@ def _read_article(tweet_id):
 
 
 def fetch_article(url):
-    tweet_id, source_url = parse_article_link(url)
+    try:
+        tweet_id, source_url = parse_article_link(url)
+    except ArticleLinkError:
+        try:
+            host = (urlsplit(url.strip()).hostname or "").lower().removeprefix("www.")
+        except (ValueError, AttributeError):
+            host = ""
+        if host in {"x.com", "twitter.com", "mobile.twitter.com"}:
+            raise
+        return fetch_web_article(url)
     try:
         result = _read_article(tweet_id)
     except (CliExecutionError, InvalidCliOutputError) as exc:

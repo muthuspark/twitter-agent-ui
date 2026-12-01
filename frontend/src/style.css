@@ -786,6 +786,37 @@ summary:focus-visible {
 :root {
   --z-sticky: 10;
 }
+
+.settings-view {
+  width: min(100%, 52rem);
+  margin-inline: auto;
+  padding: 2.25rem var(--feed-gutter) 4rem;
+}
+.settings-heading,
+.settings-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.settings-heading h2 { margin: 0.125rem 0 0; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.025em; }
+.settings-eyebrow { margin: 0; color: var(--muted); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.settings-description { margin: 0.5rem 0 0; color: var(--ink-secondary); }
+.settings-status { display: inline-flex; align-items: center; gap: 0.45rem; white-space: nowrap; padding: 0.35rem 0.6rem; border: 1px solid var(--rule); border-radius: 999px; font-size: 0.75rem; font-weight: 550; }
+.settings-status > span { width: 0.45rem; height: 0.45rem; border-radius: 50%; background: var(--muted); }
+.settings-status.is-connected > span { background: var(--success); }
+.settings-card { margin-top: 2rem; padding: 1.25rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); }
+.settings-card h3 { margin: 0; font-size: 1rem; font-weight: 600; }
+.settings-help { margin: 0.25rem 0 0; max-width: 65ch; color: var(--ink-secondary); font-size: 0.8125rem; }
+.settings-form { display: grid; gap: 0.625rem; margin-top: 1.25rem; }
+.settings-label { font-size: 0.8125rem; font-weight: 600; }
+.settings-form input { min-height: 2.625rem; padding: 0.55rem 0.7rem; border: 1px solid var(--rule-strong); background: var(--paper); color: var(--ink); }
+.settings-security-note { margin-top: 0.4rem; }
+.settings-actions { display: flex; justify-content: flex-end; margin-top: 0.35rem; }
+.settings-message { margin: 0.25rem 0 0; font-size: 0.8125rem; }
+.settings-message.is-error { color: var(--danger); }
+.settings-message.is-success { color: var(--success); }
+.settings-remove { flex: 0 0 auto; font-size: 0.75rem; }
 .thread-heading {
   position: sticky;
   top: 0;
@@ -836,5 +867,10 @@ summary:focus-visible {
   .feed-post { padding-inline: 0.5rem; }
   .feed-clickable-post { padding-inline: var(--feed-gutter); }
   .feed-post-metrics { gap: 0.75rem; }
+  .settings-view { padding-top: 1.5rem; }
+  .settings-heading, .settings-card-heading { flex-direction: column; }
+  .settings-status { align-self: flex-start; }
+  .settings-card { padding: 1rem; }
+  .settings-remove { padding-inline: 0; }
   .manuscript-shell > main:not(.feeds-view) { padding-inline: 1rem; }
 }
