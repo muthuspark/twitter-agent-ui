@@ -81,14 +81,14 @@ def test_thread_bridge_requests_conversation_and_preserves_pagination(shape):
     assert page["next_cursor"] == "next-thread-page"
 
 
-def test_thread_api_passes_post_and_cursor_and_rejects_invalid_ids(monkeypatch):
+def test_thread_api_passes_post_and_cursor_and_rejects_invalid_ids(monkeypatch, owner_client):
     def fetch(cursor, limit, tweet_id):
         assert tweet_id == "123"
         assert cursor == "reply-cursor"
         return {"tweets": [{"id": "123"}, {"id": "456"}], "next_cursor": "next", "has_more": True}
 
     monkeypatch.setattr(main, "fetch_feed_page", fetch)
-    client = TestClient(main.app)
+    client = owner_client
     response = client.get("/api/feed/thread/123", params={"cursor": "reply-cursor"})
     assert response.status_code == 200
     assert len(response.json()["tweets"]) == 2
@@ -124,14 +124,14 @@ def test_repeated_cursor_ends_pagination(monkeypatch):
     assert feed.fetch_feed_page("same") == {"tweets": [], "next_cursor": None, "has_more": False}
 
 
-def test_feed_api_passes_cursor_and_limits(monkeypatch):
+def test_feed_api_passes_cursor_and_limits(monkeypatch, owner_client):
     def fetch(cursor, limit):
         assert cursor == "opaque+/="
         assert limit == 30
         return {"tweets": [{"id": "1"}], "next_cursor": "next", "has_more": True}
 
     monkeypatch.setattr(main, "fetch_feed_page", fetch)
-    client = TestClient(main.app)
+    client = owner_client
     response = client.get("/api/feed", params={"cursor": "opaque+/=", "limit": 30})
     assert response.status_code == 200
     assert response.json()["next_cursor"] == "next"
@@ -140,11 +140,11 @@ def test_feed_api_passes_cursor_and_limits(monkeypatch):
 
 
 @pytest.mark.parametrize("error,status", [(CliExecutionError, 502), (CliNotFoundError, 503), (CliTimeoutError, 504)])
-def test_feed_api_shows_recoverable_upstream_errors(monkeypatch, error, status):
+def test_feed_api_shows_recoverable_upstream_errors(monkeypatch, error, status, owner_client):
     def fetch(**kwargs):
         raise error("Try again")
 
     monkeypatch.setattr(main, "fetch_feed_page", fetch)
-    response = TestClient(main.app).get("/api/feed")
+    response = owner_client.get("/api/feed")
     assert response.status_code == status
     assert response.json()["detail"] == "Try again"

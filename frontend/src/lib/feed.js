@@ -1,3 +1,4 @@
+import { ownerFetch, renewOwnerSession } from "./ownerSession";
 import { buildTweetActionPayload } from "./social";
 
 export function isEnglishFeedPost(tweet) {
@@ -5,13 +6,19 @@ export function isEnglishFeedPost(tweet) {
   return isEnglish(tweet?.lang) && (!tweet.quotedTweet?.text || isEnglish(tweet.quotedTweet.lang));
 }
 
-export async function submitFeedAction(tweet, action, request = fetch) {
+export async function submitFeedAction(tweet, action, request = ownerFetch, renewSession = renewOwnerSession) {
   if (!tweet?.id || !["like", "bookmark"].includes(action)) throw new Error("Choose a valid post action.");
-  const response = await request("/api/growth/approve", {
+  const options = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(buildTweetActionPayload(tweet, action)),
-  });
+  };
+  let response = await request("/api/growth/approve", options);
+  if (response.status === 403 && request !== ownerFetch) {
+    await renewSession();
+    response = await request("/api/growth/approve", options);
+    if (response.status === 403) globalThis.dispatchEvent?.(new CustomEvent("owner-session-expired", { detail: { message: "The local app session expired. Sign in again." } }));
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.ok !== true || body.record?.result?.ok === false) {
     throw new Error(body.detail || `Unable to ${action} this post. Please try again.`);

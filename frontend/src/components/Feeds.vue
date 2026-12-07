@@ -35,9 +35,11 @@ import {
   saveBlockedTerms,
 } from "../lib/blocklist";
 import FeedThread from "./FeedThread.vue";
+import { ownerFetch } from "../lib/ownerSession";
 import ImageLightbox from "./ImageLightbox.vue";
 
 const blockListOpen = ref(false);
+const props = defineProps({ credentialVersion: { type: Number, default: 0 } });
 
 async function toggleBlockList() {
   if (!blockListOpen.value) await closeThread();
@@ -91,6 +93,7 @@ let menuOrigin;
 let visitedCursors = new Set();
 let emptyPages = 0;
 let active = false;
+let credentialsStale = false;
 let observer;
 let controller;
 
@@ -317,7 +320,9 @@ async function observeEnd() {
 }
 
 async function loadMore({ refresh = false, manual = false } = {}) {
+  if (credentialsStale) refresh = true;
   if (!active || loading.value || (!refresh && !hasMore.value)) return;
+  const requestCredentialVersion = props.credentialVersion;
   if (manual || refresh) {
     autoPaused.value = false;
     emptyPages = 0;
@@ -331,7 +336,7 @@ async function loadMore({ refresh = false, manual = false } = {}) {
   try {
     const params = new URLSearchParams({ limit: "20" });
     if (requestedCursor) params.set("cursor", requestedCursor);
-    const response = await fetch(`/api/feed?${params}`, {
+    const response = await ownerFetch(`/api/feed?${params}`, {
       signal: controller.signal,
     });
     const body = await response.json().catch(() => ({}));
@@ -339,6 +344,7 @@ async function loadMore({ refresh = false, manual = false } = {}) {
       throw new Error(body.detail || "Unable to load your Twitter feed.");
     if (!Array.isArray(body.tweets))
       throw new Error("Twitter returned an invalid feed page.");
+    if (requestCredentialVersion !== props.credentialVersion) return;
     const visited = refresh ? new Set() : visitedCursors;
     const merged = mergeFeedPage(
       refresh ? [] : tweets.value,
@@ -364,6 +370,7 @@ async function loadMore({ refresh = false, manual = false } = {}) {
     if (failure.name !== "AbortError") error.value = failure.message;
   } finally {
     loading.value = false;
+    if (credentialsStale && active) { credentialsStale = false; void loadMore({ refresh: true, manual: true }); return; }
     await observeEnd();
   }
 }
@@ -390,8 +397,20 @@ onActivated(() => {
       { rootMargin: "600px 0px" },
     );
   }
-  if (!tweets.value.length && !loading.value && !error.value) loadMore();
+  if (credentialsStale) { void loadMore({ refresh: true, manual: true }); }
+  else if (!tweets.value.length && !loading.value && !error.value) loadMore();
   else observeEnd();
+});
+
+watch(() => props.credentialVersion, () => {
+  credentialsStale = true;
+  tweets.value = [];
+  likedIds.value = new Set();
+  bookmarkedIds.value = new Set();
+  selectedPost.value = null;
+  cursor.value = null;
+  hasMore.value = true;
+  if (active) void loadMore({ refresh: true, manual: true });
 });
 
 function stop() {

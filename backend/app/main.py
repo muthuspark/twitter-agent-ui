@@ -1,15 +1,23 @@
 import os
+import hashlib
+import ipaddress
+import hmac
+import asyncio
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Path as ApiPath
+from fastapi import FastAPI, HTTPException, Query, Path as ApiPath, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
 
 from app.analytics import AnalyticsConfigurationError, AnalyticsDataError, fetch_analytics_summary
-from app.articles import ArticleLinkError, ArticleContentError, fetch_article
+from app.articles import ArticleLinkError, ArticleContentError, ArticleImageTimeout, fetch_article, fetch_web_image
 from app.config import load_environment
 from app.codex_client import (
     CodexConfigurationError,
@@ -47,15 +55,106 @@ from app.twitter_cli import (
     run_growth_action,
     run_post_action,
     search_tweets,
+    get_twitter_account_id,
+    get_twitter_account_identity,
 )
 
 load_environment()
 
 app = FastAPI(title="Social Media Agent API")
 
+def _normalize_port(value: str) -> str:
+    try:
+        port = int(value, 10)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("FRONTEND_PORT must be an integer port.") from exc
+    if not 1 <= port <= 65535:
+        raise RuntimeError("FRONTEND_PORT must be between 1 and 65535.")
+    return str(port)
+
+
+FRONTEND_PORT = _normalize_port(os.environ.get("FRONTEND_PORT", "5177"))
+LOCAL_APP_PORTS = {FRONTEND_PORT, _normalize_port(os.environ.get("VITE_PREVIEW_PORT", "4173"))}
+def _canonical_origin(value: str) -> str:
+    parsed = urlsplit(value.strip().rstrip("/"))
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError("Invalid local frontend origin")
+    host = parsed.hostname.lower().rstrip(".")
+    try: host = ipaddress.ip_address(host).compressed
+    except ValueError: pass
+    if ":" in host: host = f"[{host}]"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    suffix = "" if (parsed.scheme == "http" and port == 80) or (parsed.scheme == "https" and port == 443) else f":{port}"
+    return f"{parsed.scheme.lower()}://{host}{suffix}"
+
+
+LOCAL_APP_ORIGINS = [
+    _canonical_origin(f"{scheme}://{host}:{port}")
+    for scheme in ("http", "https")
+    for host in ("localhost", "127.0.0.1", "[::1]")
+    for port in LOCAL_APP_PORTS
+]
+LOCAL_APP_ORIGINS.extend(
+    _canonical_origin(origin)
+    for origin in os.environ.get("TWITTER_AGENT_FRONTEND_ORIGINS", "").split(",")
+    if origin.strip()
+)
+OWNER_SESSION_COOKIE = "twitter_agent_owner"
+OWNER_SESSION_SECRET: bytes | None = None
+OWNER_SESSION_MAX_AGE = 1800
+ARTICLE_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="article-fetch")
+ARTICLE_FETCH_SLOTS = asyncio.Semaphore(4)
+ARTICLE_FETCH_WAITERS = 0
+ARTICLE_FETCH_MAX_WAITERS = 8
+VERIFIED_ACCOUNT_BINDINGS: dict[str, tuple[str, str | None]] = {}
+IMAGE_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="article-image")
+IMAGE_FETCH_SLOTS = asyncio.Semaphore(4)
+IMAGE_FETCH_WAITERS = 0
+IMAGE_FETCH_MAX_WAITERS = 8
+
+
+def _get_owner_session_secret() -> bytes:
+    global OWNER_SESSION_SECRET
+    if OWNER_SESSION_SECRET is None:
+        try:
+            OWNER_SESSION_SECRET = twitter_auth.owner_session_secret()
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Local session storage is unavailable.") from exc
+    return OWNER_SESSION_SECRET
+
+
+def _owner_session_signing_key() -> bytes:
+    password = os.environ.get("TWITTER_AGENT_OWNER_PASSWORD", "")
+    if not password:
+        return b""
+    return hmac.new(_get_owner_session_secret(), b"owner-session:" + password.encode(), "sha256").digest()
+
+
+def _owner_session_token() -> str:
+    issued_at = str(int(time.time()))
+    signature = hmac.new(_owner_session_signing_key(), issued_at.encode(), "sha256").hexdigest()
+    return f"{issued_at}.{signature}"
+
+
+def _valid_owner_session(value: str) -> bool:
+    try:
+        issued_at_text, signature = value.split(".", 1)
+        issued_at = int(issued_at_text)
+    except (ValueError, AttributeError):
+        return False
+    now = int(time.time())
+    if issued_at < now - OWNER_SESSION_MAX_AGE or issued_at > now:
+        return False
+    signing_key = _owner_session_signing_key()
+    if not signing_key:
+        return False
+    expected = hmac.new(signing_key, issued_at_text.encode(), "sha256").hexdigest()
+    return (signature.isascii()
+            and hmac.compare_digest(signature, expected))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=LOCAL_APP_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -75,31 +174,197 @@ class RefinePostRequest(BaseModel):
     post_text: str
 
 
-class TwitterCredentialsRequest(BaseModel):
-    auth_token: str
-    ct0: str
+def _local_app_request(request: Request) -> bool:
+    forwarded_client = request.headers.get("x-twitter-agent-client-address", "")
+    proxy_signature = request.headers.get("x-twitter-agent-proxy-auth", "")
+    proxy_secret = os.environ.get("TWITTER_AGENT_PROXY_SECRET", "").encode()
+    if not forwarded_client or not proxy_secret or not proxy_signature.isascii():
+        return False
+    expected_signature = hmac.new(proxy_secret, forwarded_client.encode(), "sha256").hexdigest()
+    if not hmac.compare_digest(proxy_signature, expected_signature):
+        return False
+    try:
+        client_address = ipaddress.ip_address(forwarded_client)
+        if isinstance(client_address, ipaddress.IPv6Address) and client_address.ipv4_mapped:
+            client_address = client_address.ipv4_mapped
+        is_local = client_address.is_loopback
+    except ValueError:
+        return False
+    origin = request.headers.get("origin", "").rstrip("/")
+    if not origin:
+        if request.method != "GET":
+            return False
+    candidate = origin or request.headers.get("referer", "")
+    if not candidate:
+        return False
+    try:
+        parsed = urlsplit(candidate)
+        host = parsed.hostname or ""
+        try:
+            address = ipaddress.ip_address(host) if host != "localhost" else None
+        except ValueError:
+            address = None
+        dns_host = bool(host and address is None and host != "localhost")
+        local_host = host == "localhost" or dns_host or (address is not None and (address.is_loopback or address.is_private or address.is_link_local))
+        local_host = local_host or parsed.scheme == "https"
+        local_frontend = local_host
+        if not local_frontend:
+            return False
+        if address is not None and not address.is_loopback and parsed.scheme != "https":
+            return False
+        if dns_host and parsed.scheme != "https":
+            return False
+        candidate_origin = f"{parsed.scheme}://{parsed.netloc}"
+        def normalized_origin(value):
+            try:
+                item = urlsplit(value)
+                port = item.port or (443 if item.scheme == "https" else 80)
+                host_value = item.hostname or ""
+                try: host_value = ipaddress.ip_address(host_value).compressed
+                except ValueError: host_value = host_value.lower().rstrip(".")
+                return item.scheme.lower(), host_value, port
+            except ValueError:
+                return None
+        if normalized_origin(candidate_origin) not in {normalized_origin(item) for item in LOCAL_APP_ORIGINS}:
+            return False
+        if origin:
+            return normalized_origin(candidate_origin) == normalized_origin(origin)
+        if is_local and request.headers.get("sec-fetch-site") == "same-origin":
+            return True
+        return bool(candidate)
+    except ValueError:
+        return False
+
+
+
+def _browser_facing_https(request: Request) -> bool:
+    forwarded_scheme = request.headers.get("x-twitter-agent-browser-scheme", "")
+    if forwarded_scheme:
+        return forwarded_scheme == "https"
+    origin = request.headers.get("origin") or request.headers.get("referer", "")
+    return origin.startswith("https://")
+
+
+def _require_local_owner_session(request: Request):
+    if (not _local_app_request(request)
+            or not _valid_owner_session(request.cookies.get(OWNER_SESSION_COOKIE, ""))):
+        raise HTTPException(status_code=403, detail="This operation requires an active local owner session.")
+
+
+@app.post("/api/settings/twitter-auth/session")
+async def create_twitter_auth_owner_session(request: Request, response: Response):
+    configured_password = os.environ.get("TWITTER_AGENT_OWNER_PASSWORD", "")
+    if not configured_password:
+        raise HTTPException(status_code=503, detail="The local owner password is not configured.")
+    if not _local_app_request(request):
+        raise HTTPException(status_code=403, detail="Only the local app owner can manage X credentials.")
+    payload_bytes = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(payload_bytes) + len(chunk) > 4096:
+                raise HTTPException(status_code=413, detail="Owner login request is too large.")
+            payload_bytes.extend(chunk)
+        payload = json.loads(payload_bytes)
+    except HTTPException:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise HTTPException(status_code=422, detail="Enter the local owner password.") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("password"), str):
+        raise HTTPException(status_code=422, detail="Enter the local owner password.")
+    try:
+        password_matches = hmac.compare_digest(payload["password"].encode("utf-8", "strict"), configured_password.encode("utf-8", "strict"))
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=422, detail="The local owner password contains invalid characters.") from None
+    if not password_matches:
+        raise HTTPException(status_code=403, detail="The local owner password is incorrect.")
+    response.set_cookie(
+        OWNER_SESSION_COOKIE, await asyncio.to_thread(_owner_session_token), httponly=True,
+        secure=_browser_facing_https(request), samesite="strict", max_age=OWNER_SESSION_MAX_AGE,
+        path="/api",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True}
+
+
+@app.post("/api/settings/owner-session")
+def renew_twitter_auth_owner_session(request: Request, response: Response):
+    _require_local_owner_session(request)
+    response.set_cookie(
+        OWNER_SESSION_COOKIE, _owner_session_token(), httponly=True,
+        secure=_browser_facing_https(request),
+        samesite="strict", max_age=OWNER_SESSION_MAX_AGE, path="/api",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True}
 
 
 @app.get("/api/settings/twitter-auth")
 def twitter_auth_status():
-    return {"ok": True, **twitter_auth.status()}
+    try:
+        return {"ok": True, **twitter_auth.status()}
+    except twitter_auth.CredentialsReadError as exc:
+        try: saved_in_app = twitter_auth.saved_file_present()
+        except OSError: saved_in_app = True
+        return {"ok": False, "configured": False, "managed_in_app": False,
+                "saved_in_app": saved_in_app, "detail": str(exc)}
+
+
+@app.get("/api/settings/twitter-account")
+def twitter_account_identity(request: Request) -> dict[str, Any]:
+    _require_local_owner_session(request)
+    try:
+        environment = {**os.environ, **twitter_auth.cli_environment()}
+        return {"ok": True, "account_id": get_twitter_account_id(environment=environment)}
+    except twitter_auth.CredentialsReadError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (OSError, CliNotFoundError, CliTimeoutError, CliExecutionError, InvalidCliOutputError) as exc:
+        raise HTTPException(status_code=503, detail="Could not verify the active X account.") from exc
 
 
 @app.put("/api/settings/twitter-auth")
-def update_twitter_auth(request: TwitterCredentialsRequest):
-    auth_token = request.auth_token.strip()
-    ct0 = request.ct0.strip()
+async def update_twitter_auth(request: Request):
+    await asyncio.to_thread(_require_local_owner_session, request)
+    payload_bytes = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(payload_bytes) + len(chunk) > 16_384:
+                raise HTTPException(status_code=413, detail="Credential request is too large.")
+            payload_bytes.extend(chunk)
+        payload = json.loads(payload_bytes)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise HTTPException(status_code=422, detail="Enter both X cookie values.") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("auth_token"), str) or not isinstance(payload.get("ct0"), str):
+        raise HTTPException(status_code=422, detail="Enter both X cookie values.")
+    auth_token = payload["auth_token"].strip()
+    ct0 = payload["ct0"].strip()
     if not auth_token or not ct0:
         raise HTTPException(status_code=422, detail="Enter both X cookie values.")
     if len(auth_token) > 4096 or len(ct0) > 4096:
         raise HTTPException(status_code=422, detail="Cookie values are too long.")
-    twitter_auth.save(auth_token, ct0)
-    return {"ok": True, **twitter_auth.status()}
+    if "\x00" in auth_token or "\x00" in ct0:
+        raise HTTPException(status_code=422, detail="Cookie values cannot contain NUL characters.")
+    try:
+        auth_token.encode("utf-8", "strict")
+        ct0.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=422, detail="Cookie values contain invalid Unicode characters.") from None
+    try:
+        await asyncio.to_thread(twitter_auth.save, auth_token, ct0)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Credential storage is unavailable.") from exc
+    try:
+        return {"ok": True, **twitter_auth.status()}
+    except twitter_auth.CredentialsReadError as exc:
+        raise HTTPException(status_code=503, detail="Credentials were saved, but their status could not be verified. Reload Settings.") from exc
 
 
 @app.delete("/api/settings/twitter-auth")
-def delete_twitter_auth():
-    twitter_auth.clear()
+def delete_twitter_auth(request: Request):
+    _require_local_owner_session(request)
+    try:
+        twitter_auth.clear()
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Saved X credentials could not be removed.") from exc
     return {"ok": True, **twitter_auth.status()}
 
 
@@ -123,17 +388,128 @@ def refine_post(request: RefinePostRequest):
 
 
 @app.post("/api/articles/read")
-def article_read(request: ArticleRequest):
+async def article_read(payload: ArticleRequest, http_request: Request):
+    await asyncio.to_thread(_require_local_owner_session, http_request)
+    global ARTICLE_FETCH_WAITERS
+    if ARTICLE_FETCH_SLOTS.locked():
+        if ARTICLE_FETCH_WAITERS >= ARTICLE_FETCH_MAX_WAITERS:
+            raise HTTPException(status_code=503, detail="The article queue is full. Please retry.")
+        ARTICLE_FETCH_WAITERS += 1
+        try:
+            await asyncio.wait_for(ARTICLE_FETCH_SLOTS.acquire(), timeout=30)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="Article loading is busy. Please retry.") from exc
+        finally:
+            ARTICLE_FETCH_WAITERS -= 1
+    else:
+        await ARTICLE_FETCH_SLOTS.acquire()
+    future = None
+    release_on_completion = False
     try:
-        return fetch_article(request.url)
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(ARTICLE_FETCH_EXECUTOR, fetch_article, payload.url)
+        return await asyncio.wait_for(asyncio.shield(future), timeout=60)
     except ArticleLinkError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ArticleImageTimeout as exc:
+        raise HTTPException(status_code=504, detail="Loading this article timed out. Please retry.") from exc
     except ArticleContentError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail="Loading this X article timed out. Please retry.") from exc
     except CliNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        def release_article_slot(done):
+            try:
+                done.exception()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                ARTICLE_FETCH_SLOTS.release()
+        if future is not None and not future.done():
+            future.add_done_callback(release_article_slot)
+            release_on_completion = True
+        raise HTTPException(status_code=504, detail="Loading this article timed out. Please retry.") from exc
+    except asyncio.CancelledError:
+        def release_article_slot(done):
+            try:
+                done.exception()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                ARTICLE_FETCH_SLOTS.release()
+        if future is not None and not future.done():
+            future.add_done_callback(release_article_slot)
+            release_on_completion = True
+        raise
+    finally:
+        if not release_on_completion:
+            ARTICLE_FETCH_SLOTS.release()
+
+
+@app.get("/api/articles/image")
+async def article_image(request: Request, url: str):
+    await asyncio.to_thread(_require_local_owner_session, request)
+    global IMAGE_FETCH_WAITERS
+    deadline = time.monotonic() + 20
+    if IMAGE_FETCH_SLOTS.locked():
+        if IMAGE_FETCH_WAITERS >= IMAGE_FETCH_MAX_WAITERS:
+            raise HTTPException(status_code=503, detail="The article image queue is full. Please retry.")
+        IMAGE_FETCH_WAITERS += 1
+        try:
+            await asyncio.wait_for(IMAGE_FETCH_SLOTS.acquire(), timeout=max(0, deadline - time.monotonic()))
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="Loading this article image timed out.") from exc
+        finally:
+            IMAGE_FETCH_WAITERS -= 1
+    else:
+        await IMAGE_FETCH_SLOTS.acquire()
+    future = None
+    release_on_completion = False
+    try:
+        if time.monotonic() >= deadline:
+            raise HTTPException(status_code=504, detail="Loading this article image timed out.")
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(IMAGE_FETCH_EXECUTOR, fetch_web_image, url, deadline)
+        content, media_type = await asyncio.wait_for(asyncio.shield(future), timeout=max(0.01, deadline - time.monotonic()))
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+    except asyncio.CancelledError:
+        if future is not None:
+            def release_after_worker(done):
+                try:
+                    done.exception()
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    IMAGE_FETCH_SLOTS.release()
+            future.add_done_callback(release_after_worker)
+            release_on_completion = True
+        raise
+    except asyncio.TimeoutError as exc:
+        if future is not None:
+            def release_after_timeout(done):
+                try: done.exception()
+                except asyncio.CancelledError: pass
+                finally: IMAGE_FETCH_SLOTS.release()
+            future.add_done_callback(release_after_timeout)
+            release_on_completion = True
+        raise HTTPException(status_code=504, detail="Loading this article image timed out.") from exc
+    except ArticleLinkError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ArticleImageTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except ArticleContentError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        if not release_on_completion:
+            IMAGE_FETCH_SLOTS.release()
 
 
 @app.get("/api/prospects/sources/research/status")
@@ -308,12 +684,16 @@ def analytics_summary(start_date: str = "28daysAgo", end_date: str = "yesterday"
 
 @app.get("/api/feed")
 def home_feed(
+    request: Request,
     cursor: str | None = Query(default=None, max_length=4096),
     limit: int = Query(default=20, ge=1, le=40),
 ) -> dict[str, Any]:
+    _require_local_owner_session(request)
     try:
         return {"ok": True, **fetch_feed_page(cursor=cursor, limit=limit)}
     except CliNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -323,13 +703,17 @@ def home_feed(
 
 @app.get("/api/feed/thread/{tweet_id}")
 def feed_thread(
+    request: Request,
     tweet_id: str = ApiPath(pattern=r"^[0-9]{1,30}$"),
     cursor: str | None = Query(default=None, max_length=4096),
     limit: int = Query(default=20, ge=1, le=40),
 ) -> dict[str, Any]:
+    _require_local_owner_session(request)
     try:
         return {"ok": True, **fetch_feed_page(cursor=cursor, limit=limit, tweet_id=tweet_id)}
     except CliNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -338,14 +722,17 @@ def feed_thread(
 
 
 @app.post("/api/growth/discover")
-def growth_discover(request: dict[str, Any]) -> dict[str, Any]:
-    query = resolve_search_query(request.get("query"))
-    max_results = request.get("max", 20)
+def growth_discover(payload: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
+    query = resolve_search_query(payload.get("query"))
+    max_results = payload.get("max", 20)
     try:
         result = search_tweets(query, max_results)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except CliNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -367,12 +754,14 @@ def growth_discover(request: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/growth/comment-candidates")
-def growth_comment_candidates() -> dict[str, Any]:
+def growth_comment_candidates(request: Request) -> dict[str, Any]:
+    _require_local_owner_session(request)
     return {"ok": True, "candidates": get_growth_store().pending_recommendations()}
 
 
 @app.post("/api/growth/comment-candidates/{recommendation_id}/alternatives")
-def growth_comment_alternatives(recommendation_id: int = ApiPath(gt=0)) -> dict[str, Any]:
+def growth_comment_alternatives(request: Request, recommendation_id: int = ApiPath(gt=0)) -> dict[str, Any]:
+    _require_local_owner_session(request)
     store = get_growth_store()
     candidate = next(
         (item for item in store.pending_recommendations() if item["id"] == recommendation_id),
@@ -397,7 +786,8 @@ def growth_comment_alternatives(recommendation_id: int = ApiPath(gt=0)) -> dict[
 
 
 @app.post("/api/growth/comment-candidates/refresh")
-def refresh_comment_candidates(request: dict[str, Any]) -> dict[str, Any]:
+def refresh_comment_candidates(request: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
     query = resolve_search_query(request.get("query"))
     try:
         max_results = max(1, min(30, int(request.get("max", 12) or 12)))
@@ -427,6 +817,8 @@ def refresh_comment_candidates(request: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=502, detail=str(feed_exc)) from feed_exc
         search_source = "home_timeline"
     except CliNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -478,7 +870,8 @@ def refresh_comment_candidates(request: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/growth/analyze")
-def growth_analyze(request: dict[str, Any]) -> dict[str, Any]:
+def growth_analyze(request: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
     candidates = request.get("candidates", [])
     if not isinstance(candidates, list) or not candidates:
         raise HTTPException(status_code=422, detail="Candidates are required")
@@ -504,11 +897,21 @@ def growth_analyze(request: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/growth/approve")
-def growth_approve(request: dict[str, Any]) -> dict[str, Any]:
+def growth_approve(payload: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
+    request = payload
     action = str(request.get("action", "")).strip()
     tweet_id = str(request.get("tweet_id", "")).strip()
     comment_text = str(request.get("comment_text", "") or "")
     recommendation_id = request.get("recommendation_id")
+    raw_metadata = request.get("metadata")
+    if raw_metadata is not None and not isinstance(raw_metadata, dict):
+        raise HTTPException(status_code=422, detail="Action metadata must be an object.")
+    action_metadata = raw_metadata or {}
+    if action_metadata.get("source_tweet") is not None and not isinstance(action_metadata["source_tweet"], dict):
+        raise HTTPException(status_code=422, detail="Source post metadata must be an object.")
+    try: json.dumps(action_metadata, allow_nan=False)
+    except (ValueError, TypeError): raise HTTPException(status_code=422, detail="Action metadata contains invalid values.") from None
     if action == "skip":
         if not tweet_id:
             raise HTTPException(status_code=422, detail="Tweet id is required")
@@ -520,12 +923,28 @@ def growth_approve(request: dict[str, Any]) -> dict[str, Any]:
             status="approved",
             command=[],
             result={"ok": True, "skipped": True},
-            metadata=request.get("metadata") if isinstance(request.get("metadata"), dict) else {},
+            metadata=action_metadata,
         )
         return {"ok": True, "record": record}
 
+    action_environment = None
+    account_id = ""
+    if action in {"like", "bookmark"}:
+        if not tweet_id:
+            raise HTTPException(status_code=422, detail="Tweet id is required")
+        try:
+            action_environment = {**os.environ, **twitter_auth.cli_environment()}
+        except twitter_auth.CredentialsReadError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        try:
+            account_id = get_twitter_account_id(environment=action_environment)
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Could not verify the active X account before acting.") from exc
+        except (CliNotFoundError, CliTimeoutError, CliExecutionError, InvalidCliOutputError) as exc:
+            raise HTTPException(status_code=503, detail="Could not verify the active X account before acting.") from exc
     try:
-        result = run_growth_action(action, tweet_id, comment_text)
+        result = (run_growth_action(action, tweet_id, comment_text, environment=action_environment)
+                  if action_environment is not None else run_growth_action(action, tweet_id, comment_text))
     except GrowthValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except CliNotFoundError as exc:
@@ -535,6 +954,10 @@ def growth_approve(request: dict[str, Any]) -> dict[str, Any]:
     except (CliExecutionError, InvalidCliOutputError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    if account_id:
+        action_metadata = {**action_metadata, "account_id": account_id}
+        fingerprint = hashlib.sha256("\0".join(action_environment.get(key, "") for key in ("TWITTER_AUTH_TOKEN", "TWITTER_CT0")).encode()).hexdigest()
+        VERIFIED_ACCOUNT_BINDINGS[fingerprint] = (account_id, None)
     record = get_growth_store().record_action(
         recommendation_id=recommendation_id,
         action=action,
@@ -543,7 +966,7 @@ def growth_approve(request: dict[str, Any]) -> dict[str, Any]:
         status="approved",
         command=result.command,
         result=result.data,
-        metadata=request.get("metadata") if isinstance(request.get("metadata"), dict) else {},
+        metadata=action_metadata,
     )
     return {"ok": True, "record": record}
 
@@ -561,11 +984,14 @@ def editorial_direction():
 
 
 @app.get("/api/posts/saved")
-def saved_posts(kind: str = Query("likes", pattern="^(likes|bookmarks)$")):
+def saved_posts(request: Request, kind: str = Query("likes", pattern="^(likes|bookmarks)$")):
+    _require_local_owner_session(request)
     fetch = fetch_recent_liked_posts if kind == "likes" else fetch_recent_bookmarked_posts
     try:
         posts = fetch(40)
     except CliNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except twitter_auth.CredentialsReadError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CliTimeoutError as exc:
         raise HTTPException(status_code=504, detail="Loading saved posts timed out. Please retry.") from exc
@@ -580,9 +1006,10 @@ def editorial_essay():
 
 
 @app.post("/api/posts/ideas")
-def post_ideas(request: dict[str, Any]) -> dict[str, Any]:
+def post_ideas(request: dict[str, Any], http_request: Request) -> dict[str, Any]:
     editorial = required_editorial_context()
     source_mode = str(request.get("source_mode") or "trends")
+    _require_local_owner_session(http_request)
     if source_mode not in {"trends", "interests", "essay"}:
         raise HTTPException(status_code=422, detail="Choose essay research, recent interests, or essay only.")
     idea_type = str(request.get("idea_type") or "mix")
@@ -605,9 +1032,29 @@ def post_ideas(request: dict[str, Any]) -> dict[str, Any]:
         except ResearchError:
             context["warning"] = "Recent research was unavailable. Drafts will draw only from your essay, without new factual claims."
     elif source_mode == "interests":
-        context = collect_interest_context(store, fetch_recent_liked_posts, fetch_recent_bookmarked_posts)
+        try:
+            interest_environment = {**os.environ, **twitter_auth.cli_environment()}
+        except twitter_auth.CredentialsReadError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        fingerprint = hashlib.sha256("\0".join(interest_environment.get(key, "") for key in ("TWITTER_AUTH_TOKEN", "TWITTER_CT0")).encode()).hexdigest()
+        identity_unverified = False
+        try:
+            account_id, account_handle = get_twitter_account_identity(environment=interest_environment)
+            VERIFIED_ACCOUNT_BINDINGS[fingerprint] = (account_id, account_handle)
+        except (OSError, CliNotFoundError, CliTimeoutError, CliExecutionError, InvalidCliOutputError):
+            account_id, account_handle = VERIFIED_ACCOUNT_BINDINGS.get(fingerprint, ("", None))
+            identity_unverified = True
+        context = collect_interest_context(
+            store,
+            lambda limit: fetch_recent_liked_posts(limit=limit, environment=interest_environment, handle=account_handle),
+            lambda limit: fetch_recent_bookmarked_posts(limit=limit, environment=interest_environment),
+            account_id=account_id,
+        )
+        if identity_unverified and not account_id and (context["likes"] or context["bookmarks"]):
+            context["warning"] = " ".join(filter(None, [context["warning"], "Account verification failed, so local activity was excluded."]))
         if not context["likes"] and not context["bookmarks"]:
-            detail = "No eligible likes or bookmarks found for the last 48 hours. Choose Essay only to draft directly from your essay."
+            detail = ("The active account could not be verified. A prior verified account binding was used if available; otherwise account-scoped local activity was excluded. Reconnect X credentials and retry." if identity_unverified else
+                      "No eligible likes or bookmarks found for the last 48 hours. Choose Essay only to draft directly from your essay.")
             if context["warning"]:
                 detail += " " + context["warning"]
             raise HTTPException(status_code=422, detail=detail)
@@ -652,9 +1099,12 @@ def post_ideas(request: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/posts/approve")
-def approve_post(request: dict[str, Any]) -> dict[str, Any]:
+def approve_post(request: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
     post_text = str(request.get("post_text", "") or "").strip()
     metadata = request.get("metadata") if isinstance(request.get("metadata"), dict) else {}
+    try: json.dumps(metadata, allow_nan=False)
+    except (ValueError, TypeError): raise HTTPException(status_code=422, detail="Post metadata contains invalid values.") from None
     try:
         post_idea = metadata.get('post_idea')
         if isinstance(post_idea, dict) and post_idea.get('essay_version'):
@@ -696,7 +1146,8 @@ def approve_post(request: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/growth/reject")
-def growth_reject(request: dict[str, Any]) -> dict[str, Any]:
+def growth_reject(request: dict[str, Any], http_request: Request) -> dict[str, Any]:
+    _require_local_owner_session(http_request)
     action = str(request.get("action", "")).strip() or "skip"
     tweet_id = str(request.get("tweet_id", "")).strip()
     if not tweet_id:
@@ -714,6 +1165,39 @@ def growth_reject(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "record": record}
 
 
+@app.post("/api/growth/history/assign-current-account")
+async def assign_legacy_interest_history(request: Request) -> dict[str, Any]:
+    await asyncio.to_thread(_require_local_owner_session, request)
+    payload_bytes = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(payload_bytes) + len(chunk) > 4096:
+                raise HTTPException(status_code=413, detail="Account confirmation request is too large.")
+            payload_bytes.extend(chunk)
+        payload = json.loads(payload_bytes)
+    except HTTPException:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise HTTPException(status_code=422, detail="Enter valid account confirmation JSON.") from None
+    expected_account_id = payload.get("account_id", "") if isinstance(payload, dict) else ""
+    if not isinstance(expected_account_id, str) or not expected_account_id or not expected_account_id.isascii():
+        raise HTTPException(status_code=422, detail="Confirm the X account before assigning local activity.")
+    try:
+        environment = {**os.environ, **twitter_auth.cli_environment()}
+    except twitter_auth.CredentialsReadError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        account_id = await asyncio.to_thread(get_twitter_account_id, environment=environment)
+    except (OSError, CliNotFoundError, CliTimeoutError, CliExecutionError, InvalidCliOutputError) as exc:
+        raise HTTPException(status_code=503, detail="Could not verify the active X account.") from exc
+    if (not isinstance(expected_account_id, str) or not expected_account_id.isascii()
+            or not str(account_id).isascii() or not hmac.compare_digest(str(account_id), expected_account_id)):
+        raise HTTPException(status_code=409, detail="The active X account changed. Verify the account and retry.")
+    assigned = await asyncio.to_thread(lambda: get_growth_store().assign_unscoped_interest_actions(account_id))
+    return {"ok": True, "assigned": assigned}
+
+
 @app.get("/api/growth/history")
-def growth_history() -> dict[str, Any]:
+def growth_history(request: Request) -> dict[str, Any]:
+    _require_local_owner_session(request)
     return {"ok": True, "history": get_growth_store().history()}

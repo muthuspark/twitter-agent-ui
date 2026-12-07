@@ -7,15 +7,22 @@ Minimal Vue/Vite + FastAPI UI for the installed `twitter` CLI.
 - `twitter` is installed and authenticated on this machine.
 - Python 3.12 or compatible Python 3.
 - Node.js 22 or compatible Node.js.
+- Cairo native libraries for article SVG image conversion (`brew install cairo` on macOS; `sudo apt install libcairo2` on Debian or Ubuntu).
 
 ## Run Backend
 
+For manual startup, use two terminals and keep them open. In the backend terminal, configure a proxy signing secret and an owner password first. Keep both values private:
+
 ```bash
+export TWITTER_AGENT_PROXY_SECRET="$(openssl rand -hex 32)"
+OWNER_PASSWORD="$(openssl rand -hex 24)"
+printf 'Use this exact value for TWITTER_AGENT_PROXY_SECRET in the frontend terminal: %s\n' "$TWITTER_AGENT_PROXY_SECRET"
+printf 'Local owner password: %s\n' "$OWNER_PASSWORD"
 python3 -m pip install -r backend/requirements.txt
-python3 -m uvicorn app.main:app --app-dir backend --reload
+TWITTER_AGENT_OWNER_PASSWORD="$OWNER_PASSWORD" python3 -m uvicorn app.main:app --app-dir backend --reload
 ```
 
-The API runs on `http://127.0.0.1:8000`.
+Keep Uvicorn running in this terminal. The API runs on `http://127.0.0.1:8000`. The owner password is printed before Uvicorn starts.
 
 All AI requests use the installed `codex` CLI. Run `codex login` before starting
 the backend. No DeepSeek API key is used. Text requests run in temporary, read-only
@@ -33,12 +40,23 @@ Put these in `.env` at the project root or `backend/.env`. Shell environment var
 
 ## Run Frontend
 
+Install the frontend dependencies:
+
 ```bash
 npm --prefix frontend install
-npm --prefix frontend run dev
 ```
 
-Open the Vite URL, usually `http://localhost:5177`.
+In a second terminal, set the same proxy secret used by the backend and start Vite. Vite binds to all IPv4 interfaces with this manual command:
+
+```bash
+printf 'Proxy secret: '; read -rs TWITTER_AGENT_PROXY_SECRET; echo
+export TWITTER_AGENT_PROXY_SECRET
+npm --prefix frontend run dev -- --host 127.0.0.1
+```
+
+The app asks for the owner password when it opens. Keep the generated values private. When using `./start.sh`, read the owner password from the owner-only `.run/owner-password` file. For LAN access with `./start.sh`, set `FRONTEND_HOST` to the desired interface address. For LAN access with either startup method, provide `VITE_HTTPS_KEY` and `VITE_HTTPS_CERT` paths. Use absolute TLS file paths during manual startup.
+
+Open the Vite URL. Use `https://` when both TLS files are set; otherwise the default is `http://localhost:5177`. For manual HTTPS startup, set `TWITTER_AGENT_FRONTEND_ORIGINS` in the backend terminal to the exact browser origin before starting it, such as `https://localhost:5177` or `https://192.168.1.20:5177`. With `./start.sh`, set `FRONTEND_ORIGIN` when you need a specific LAN origin.
 
 ## Run Both Services
 

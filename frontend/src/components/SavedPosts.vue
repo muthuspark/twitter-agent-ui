@@ -1,14 +1,17 @@
 <script setup>
 import { Bookmark, ExternalLink, Heart, RefreshCw } from "@lucide/vue";
-import { onActivated, onDeactivated, ref } from "vue";
+import { onActivated, onDeactivated, ref, watch } from "vue";
 import { formatDate, formatMetric } from "../lib/format";
 import { tweetUrl } from "../lib/social";
+import { ownerFetch } from "../lib/ownerSession";
 
 const kind = ref("likes");
+const props = defineProps({ credentialVersion: { type: Number, default: 0 } });
 const posts = ref([]);
 const loading = ref(false);
 const error = ref("");
 let requestVersion = 0;
+let active = false;
 
 async function loadPosts(nextKind = kind.value) {
   if (nextKind !== kind.value) posts.value = [];
@@ -17,7 +20,7 @@ async function loadPosts(nextKind = kind.value) {
   loading.value = true;
   error.value = "";
   try {
-    const response = await fetch(`/api/posts/saved?kind=${encodeURIComponent(kind.value)}`);
+    const response = await ownerFetch(`/api/posts/saved?kind=${encodeURIComponent(kind.value)}`);
     const body = await response.json().catch(() => ({}));
     if (!response.ok || body.ok !== true) throw new Error(body.detail || `Unable to load ${kind.value}.`);
     if (version === requestVersion) posts.value = Array.isArray(body.posts) ? body.posts : [];
@@ -36,8 +39,9 @@ function deactivate() {
   loading.value = false;
 }
 
-onActivated(() => loadPosts());
-onDeactivated(deactivate);
+onActivated(() => { active = true; void loadPosts(); });
+onDeactivated(() => { active = false; deactivate(); });
+watch(() => props.credentialVersion, () => { posts.value = []; if (active) void loadPosts(); });
 </script>
 
 <template>

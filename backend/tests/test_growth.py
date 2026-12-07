@@ -147,20 +147,20 @@ def test_rejects_comment_without_text():
 
 
 def test_run_growth_action_executes_safe_argument_list(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         assert command == ["twitter", "like", "123", "--json"]
         return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    result = run_growth_action("like", "123")
+    result = run_growth_action("like", "123", environment={})
 
     assert result.command == ["twitter", "like", "123", "--json"]
     assert result.data == {"ok": True}
 
 
 def test_run_post_action_executes_safe_argument_list(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         assert command == ["opencli", "twitter", "post", "Approved post", "-f", "json", "--window", "background"]
         return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "data": [{"status": "success", "id": "post-1"}]}), "")
 

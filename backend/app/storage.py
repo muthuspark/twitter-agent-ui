@@ -5,6 +5,13 @@ from pathlib import Path
 from typing import Any
 
 
+def _normalize_nonfinite(value):
+    if isinstance(value, float) and not __import__("math").isfinite(value): return None
+    if isinstance(value, list): return [_normalize_nonfinite(item) for item in value]
+    if isinstance(value, dict): return {key: _normalize_nonfinite(item) for key, item in value.items()}
+    return value
+
+
 class GrowthStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -162,7 +169,7 @@ class GrowthStore:
                     status,
                     json.dumps(command),
                     json.dumps(result),
-                    json.dumps(metadata),
+                    json.dumps(metadata, allow_nan=False),
                 ),
             )
         return {
@@ -224,7 +231,7 @@ class GrowthStore:
             ).fetchall()
         return {str(row["tweet_id"]) for row in rows}
 
-    def recent_liked_posts(self, limit: int = 20) -> list[dict[str, Any]]:
+    def recent_liked_posts(self, limit: int = 20, account_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -235,16 +242,24 @@ class GrowthStore:
             ).fetchall()
         posts: dict[str, dict[str, Any]] = {}
         for row in rows:
-            source = json.loads(row["metadata_json"]).get("source_tweet") or {}
-            if source.get("text") and row["tweet_id"] not in posts:
+            try:
+                metadata = json.loads(row["metadata_json"])
+            except (ValueError, TypeError):
+                continue
+            if account_id is not None and (not isinstance(metadata, dict) or metadata.get("account_id") != account_id):
+                continue
+            source = metadata.get("source_tweet") or {}
+            if isinstance(source, dict) and source.get("text") and row["tweet_id"] not in posts:
                 posts[row["tweet_id"]] = {"id": row["tweet_id"], "text": source["text"][:4000]}
             if len(posts) >= limit:
                 break
         return list(posts.values())
 
     def recent_interest_posts(
-        self, action: str, since: datetime, until: datetime, limit: int = 100,
+        self, action: str, since: datetime, until: datetime, limit: int = 100, account_id: str = "",
     ) -> list[dict[str, Any]]:
+        if not account_id:
+            return []
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -258,8 +273,14 @@ class GrowthStore:
             ).fetchall()
         posts = {}
         for row in rows:
-            source = json.loads(row["metadata_json"]).get("source_tweet") or {}
-            if source.get("text") and row["tweet_id"] not in posts:
+            try:
+                metadata = json.loads(row["metadata_json"])
+            except (ValueError, TypeError):
+                continue
+            if metadata.get("account_id") != account_id:
+                continue
+            source = metadata.get("source_tweet") or {}
+            if isinstance(source, dict) and source.get("text") and row["tweet_id"] not in posts:
                 posts[row["tweet_id"]] = {
                     "id": row["tweet_id"], "text": str(source["text"])[:4000],
                     "timestamp": row["created_at"], "timestamp_basis": "action_time",
@@ -267,6 +288,21 @@ class GrowthStore:
             if len(posts) >= limit:
                 break
         return list(posts.values())
+
+    def assign_unscoped_interest_actions(self, account_id: str) -> int:
+        with self._connect() as connection:
+            connection.execute("begin immediate")
+            rows = connection.execute("select id, metadata_json from actions where action in ('like', 'bookmark') and status = 'approved'").fetchall()
+            updates = []
+            for row in rows:
+                try: metadata = json.loads(row["metadata_json"])
+                except (ValueError, TypeError): continue
+                if isinstance(metadata, dict) and not metadata.get("account_id"):
+                    metadata = _normalize_nonfinite(metadata)
+                    metadata["account_id"] = account_id
+                    updates.append((json.dumps(metadata, allow_nan=False), row["id"]))
+            cursor = connection.executemany("update actions set metadata_json = ? where id = ?", updates)
+        return max(cursor.rowcount, 0)
 
     def preference_memory(self, limit: int = 30) -> dict[str, Any]:
         records = list(reversed(self.history(limit=limit)))

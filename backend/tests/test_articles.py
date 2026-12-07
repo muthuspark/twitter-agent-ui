@@ -55,12 +55,13 @@ def test_handles_missing_or_invalid_author_and_date_without_inventing_metadata()
     assert result['author_name']==result['author_handle']==result['published_at']==''
 
 
-def test_article_endpoint_and_failure_states(monkeypatch):
+def test_article_endpoint_and_failure_states(monkeypatch, owner_client):
     from app import main
-    client=TestClient(main.app)
+    client=owner_client
     monkeypatch.setattr(articles,'_read_article',lambda tweet_id:payload())
     assert client.post('/api/articles/read',json={'url':EXAMPLE}).json()['title']=='A full article'
-    assert client.post('/api/articles/read',json={'url':'https://example.com'}).status_code==422
+    monkeypatch.setattr(articles, 'fetch_web_article', lambda url: {"title": "Public article"})
+    assert client.post('/api/articles/read',json={'url':'https://example.com'}).json()['title']=='Public article'
     assert client.post('/api/articles/read',json={'url':None}).status_code==422
     for exception,status in [(CliTimeoutError('timeout'),504),(CliNotFoundError('missing CLI'),503),(CliExecutionError('auth failed'),502)]:
         def fail(*args,**kwargs):raise exception
@@ -137,6 +138,7 @@ def test_bridge_preserves_raw_article_without_changing_client():
 def test_article_bridge_runs_in_cli_environment_with_bounded_timeout(monkeypatch):
     from types import SimpleNamespace
     monkeypatch.setattr(articles,'cli_python_command',lambda:['/cli/python'])
+    monkeypatch.setattr(articles,'cli_environment',lambda:{})
     def run(command, **kwargs):
         assert command[0]=='/cli/python' and command[-1].endswith('/article_bridge.py')
         assert kwargs['timeout']==45 and kwargs['capture_output']

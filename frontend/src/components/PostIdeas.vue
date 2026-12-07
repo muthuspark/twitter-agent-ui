@@ -9,6 +9,7 @@ import {
 } from "@lucide/vue";
 import { computed, onActivated, ref, watch } from "vue";
 import { formatDate } from "../lib/format";
+import { ownerFetch } from "../lib/ownerSession";
 import { postIdeasInOrder } from "../lib/postIdeas";
 
 const draftStorageKey = "twitter-workbench-post-ideas-essay-v1";
@@ -125,7 +126,7 @@ function postTone(idea) {
 }
 
 async function requestJson(path, payload) {
-  const response = await fetch(path, {
+  const response = await ownerFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),

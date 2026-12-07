@@ -1,5 +1,6 @@
 <script setup>
-import { computed, defineAsyncComponent, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
+import { establishOwnerSession, ownerFetch, ownerOriginIsSecure, renewOwnerSession } from "./lib/ownerSession";
 import { ArrowUp, Plus, Sparkles, X } from "@lucide/vue";
 
 // Each screen owns its data and lifecycle. Load it on first visit and retain its state.
@@ -58,6 +59,17 @@ const activeView = computed(() =>
   views.find((view) => view.id === activeTab.value),
 );
 const articleReady = ref(false);
+const ownerSessionReady = ref(false);
+const secureOwnerOrigin = ownerOriginIsSecure();
+const ownerSessionError = ref("");
+const ownerSessionNotice = ref("");
+const ownerPassword = ref("");
+const feedCredentialVersion = ref(0);
+let ownerRenewalTimer;
+let ownerRetryTimer;
+let appMounted = false;
+const initialSessionPending = ref(true);
+let ownerLoginInFlight = false;
 const composerOpen = ref(false);
 const postText = ref("");
 const composeError = ref("");
@@ -89,7 +101,7 @@ async function publishPost() {
   posting.value = true;
   composeError.value = "";
   try {
-    const response = await fetch("/api/posts/approve", {
+    const response = await ownerFetch("/api/posts/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ post_text: postText.value }),
@@ -120,6 +132,85 @@ function rememberArticle(url) {
   window.history.replaceState(window.history.state, "", location);
 }
 
+async function loginOwner() {
+  if (initialSessionPending.value || ownerLoginInFlight) return;
+  ownerLoginInFlight = true;
+  window.clearTimeout(ownerRetryTimer);
+  ownerSessionError.value = "";
+  try {
+    await establishOwnerSession(ownerPassword.value);
+    ownerPassword.value = "";
+    ownerSessionReady.value = true;
+    ownerSessionNotice.value = "";
+    const currentArticle = new URL(window.location.href).searchParams.get("article") || "";
+    if (currentArticle) {
+      activeTab.value = "articleReader";
+      readerBindings.initialUrl = currentArticle;
+    }
+  } catch (error) {
+    ownerSessionError.value = error.message || "Unable to verify the local app owner.";
+  } finally {
+    ownerLoginInFlight = false;
+  }
+}
+
+onMounted(() => {
+  appMounted = true;
+  window.addEventListener("owner-session-expired", handleOwnerSessionExpired);
+  retryInitialOwnerSession();
+  ownerRenewalTimer = window.setInterval(async () => {
+    if (!ownerSessionReady.value) return;
+    try {
+      await renewOwnerSession();
+      ownerSessionNotice.value = "";
+    } catch (error) {
+      if (error.status === 403) {
+        ownerSessionError.value = error.message || "The local app session expired. Sign in again.";
+        ownerSessionReady.value = false;
+      } else {
+        ownerSessionNotice.value = "Session renewal is temporarily unavailable. The app will retry.";
+        if (appMounted) ownerRetryTimer = window.setTimeout(async () => {
+          try { await renewOwnerSession(); ownerSessionNotice.value = ""; }
+          catch (retryError) { if (retryError.status === 403) { ownerSessionError.value = retryError.message; ownerSessionNotice.value = ""; ownerSessionReady.value = false; } }
+        }, 30_000);
+      }
+    }
+  }, 15 * 60 * 1000);
+});
+
+async function retryInitialOwnerSession() {
+  if (ownerSessionReady.value || ownerLoginInFlight) return;
+  if (!secureOwnerOrigin) { initialSessionPending.value = false; return; }
+  try {
+    await renewOwnerSession();
+    if (!appMounted) return;
+    ownerSessionReady.value = true;
+    initialSessionPending.value = false;
+    ownerSessionError.value = "";
+    ownerSessionNotice.value = "";
+  } catch (error) {
+    if (!appMounted) return;
+    if (error.status === 403) {
+      initialSessionPending.value = false;
+      ownerSessionError.value = error.message || "The local app session expired. Sign in again.";
+      ownerSessionReady.value = false;
+      return;
+    }
+    ownerSessionNotice.value = "The local app session could not be checked yet. Retrying automatically.";
+    initialSessionPending.value = false;
+    ownerRetryTimer = window.setTimeout(retryInitialOwnerSession, 30_000);
+  }
+}
+
+function handleOwnerSessionExpired(event) {
+  ownerSessionError.value = event.detail?.message || "The local app session expired. Sign in again.";
+  ownerSessionReady.value = false;
+}
+
+function handleCredentialsChanged() { feedCredentialVersion.value += 1; }
+
+onUnmounted(() => { appMounted = false; window.removeEventListener("owner-session-expired", handleOwnerSessionExpired); window.clearInterval(ownerRenewalTimer); window.clearTimeout(ownerRetryTimer); });
+
 const readerBindings = {
   initialUrl: initialArticleUrl,
   onReady: (ready) => {
@@ -138,13 +229,27 @@ watch(activeTab, (tab) => {
 </script>
 
 <template>
+  <div v-if="!ownerSessionReady" class="manuscript-app owner-login">
+    <form class="owner-login-card" @submit.prevent="loginOwner">
+      <h1>Local owner sign in</h1>
+      <p>Use <code>TWITTER_AGENT_OWNER_PASSWORD</code>. <code>./start.sh</code> stores it in <code>.run/owner-password</code>.</p>
+      <label for="owner-password">Owner password</label>
+      <input id="owner-password" v-model="ownerPassword" type="password" autocomplete="current-password" :disabled="!secureOwnerOrigin" required />
+      <p v-if="!secureOwnerOrigin" role="alert">Owner sign-in requires HTTPS for network access. Use localhost or configure HTTPS for LAN access.</p>
+      <p v-if="ownerSessionError" role="alert">{{ ownerSessionError }}</p>
+      <p v-if="ownerSessionNotice" class="owner-session-notice" role="status">{{ ownerSessionNotice }}</p>
+      <button class="button button-primary" type="submit" :disabled="!secureOwnerOrigin || initialSessionPending">Continue</button>
+    </form>
+  </div>
   <div
+    v-else
     class="manuscript-app"
     :class="{
       'article-print-view': activeTab === 'articleReader' && articleReady,
     }"
   >
     <div class="manuscript-shell">
+      <p v-if="ownerSessionNotice" class="owner-session-notice" role="status">{{ ownerSessionNotice }}</p>
       <header class="manuscript-header">
         <h1 class="sr-only">Social Media Agent</h1>
         <nav aria-label="Main navigation" class="manuscript-nav">
@@ -171,11 +276,12 @@ watch(activeTab, (tab) => {
           aria-label="Feed controls"
         ></div>
       </header>
-      <KeepAlive>
+      <KeepAlive :max="8">
         <component
           :is="activeView.component"
           :key="activeTab"
-          v-bind="activeTab === 'articleReader' ? readerBindings : {}"
+          @credentials-changed="handleCredentialsChanged"
+          v-bind="activeTab === 'articleReader' ? readerBindings : (activeTab === 'feeds' || activeTab === 'savedPosts' ? { credentialVersion: feedCredentialVersion } : {})"
         />
       </KeepAlive>
     </div>

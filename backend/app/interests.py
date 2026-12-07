@@ -31,7 +31,7 @@ def collect_interest_context(
     store: GrowthStore,
     fetch_likes: Callable[..., list[dict[str, Any]]],
     fetch_bookmarks: Callable[..., list[dict[str, Any]]],
-    *, now: datetime | None = None,
+    *, now: datetime | None = None, account_id: str = "",
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(hours=WINDOW_HOURS)
@@ -42,12 +42,12 @@ def collect_interest_context(
     for action, label, fetch in (
         ("like", "likes", fetch_likes), ("bookmark", "bookmarks", fetch_bookmarks),
     ):
-        posts = {post["id"]: post for post in store.recent_interest_posts(action, since, now)}
+        posts = {post["id"]: post for post in store.recent_interest_posts(action, since, now, account_id=account_id)}
         try:
             imported = fetch(limit=100)
         except CLI_ERRORS:
             imported = []
-            warnings.append(f"Could not load {label} from X; using available activity recorded in this app.")
+            warnings.append(f"Could not load {label} from X." + (" Using available activity recorded in this app." if posts else ""))
         for post in imported:
             post_id = str(post.get("id") or "")
             if not post_id or not post.get("text") or post_id in posts:

@@ -86,7 +86,7 @@ def test_existing_database_migrates_and_product_queue_survives_reload(tmp_path):
     assert next(row for row in rows if row["tweet_id"] == "legacy")["opportunity"] == {}
 
 
-def test_alternatives_endpoint_keeps_saved_opportunity(monkeypatch, tmp_path):
+def test_alternatives_endpoint_keeps_saved_opportunity(monkeypatch, tmp_path, owner_client):
     store = GrowthStore(tmp_path / "growth.sqlite3")
     saved = store.save_recommendations([{
         **recommendation("1", PRODUCT), "comment": "A product introduction.",
@@ -97,7 +97,7 @@ def test_alternatives_endpoint_keeps_saved_opportunity(monkeypatch, tmp_path):
         assert kwargs["opportunity"] == PRODUCT
         return ["First angle", "Second angle"]
     monkeypatch.setattr(main, "generate_comment_alternatives_with_codex", alternatives)
-    response = TestClient(main.app).post(f"/api/growth/comment-candidates/{saved['id']}/alternatives")
+    response = owner_client.post(f"/api/growth/comment-candidates/{saved['id']}/alternatives")
     assert response.status_code == 200
     assert response.json()["alternatives"] == ["First angle", "Second angle"]
 

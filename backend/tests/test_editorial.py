@@ -229,13 +229,13 @@ def test_read_essay_endpoint_and_direction_match_file(essay):
     assert client.get("/api/posts/essay").text == essay.read_text()
 
 
-def test_changed_essay_blocks_stale_draft_approval(monkeypatch, essay):
+def test_changed_essay_blocks_stale_draft_approval(monkeypatch, essay, owner_client):
     old_version = editorial.load_editorial_context()['version']
     essay.write_text(essay.read_text() + '\nA new argument about ownership.')
     def unexpected(*a, **k):
         pytest.fail('A stale essay draft must not be published')
     monkeypatch.setattr(main, 'run_post_action', unexpected)
-    response = TestClient(main.app).post('/api/posts/approve', json={
+    response = owner_client.post('/api/posts/approve', json={
         'post_text': 'An older draft.', 'metadata': {'post_idea': {'essay_version': old_version}},
     })
     assert response.status_code == 422

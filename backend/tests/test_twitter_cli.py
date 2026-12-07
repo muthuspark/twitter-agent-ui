@@ -3,6 +3,12 @@ import subprocess
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def no_host_credentials(monkeypatch):
+    monkeypatch.delenv("TWITTER_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("TWITTER_CT0", raising=False)
+    monkeypatch.setattr("app.twitter_auth.cli_environment", lambda: {})
+
 from app.twitter_cli import (
     CliExecutionError,
     CliNotFoundError,
@@ -81,7 +87,7 @@ def test_resolve_search_query_uses_buyer_problem_batch():
 
 
 def test_runs_command_and_parses_json(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         assert command == ["twitter", "search", "agents", "--max", "20", "--json"]
         assert capture_output is True
         assert text is True
@@ -98,7 +104,7 @@ def test_runs_command_and_parses_json(monkeypatch):
 
 
 def test_maps_non_zero_exit_to_execution_error(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         return subprocess.CompletedProcess(command, 1, "", "not authenticated")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -110,7 +116,7 @@ def test_maps_non_zero_exit_to_execution_error(monkeypatch):
 
 
 def test_maps_timeout_to_timeout_error(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         raise subprocess.TimeoutExpired(command, timeout)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -120,7 +126,7 @@ def test_maps_timeout_to_timeout_error(monkeypatch):
 
 
 def test_maps_missing_binary_to_not_found_error(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         raise FileNotFoundError("twitter")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -130,7 +136,7 @@ def test_maps_missing_binary_to_not_found_error(monkeypatch):
 
 
 def test_maps_invalid_json_to_output_error(monkeypatch):
-    def fake_run(command, capture_output, text, timeout, check):
+    def fake_run(command, env, capture_output, text, timeout, check):
         return subprocess.CompletedProcess(command, 0, "plain table output", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)

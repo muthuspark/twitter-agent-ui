@@ -1,18 +1,25 @@
 <script setup>
 import {
   computed,
+  nextTick,
   onActivated,
+  onBeforeUnmount,
   onDeactivated,
   onMounted,
-  onUnmounted,
   ref,
 } from "vue";
 import { ExternalLink, Printer } from "@lucide/vue";
+import { ownerFetch } from "../lib/ownerSession";
 import {
   articleDate,
+  disposeArticleImageUrls,
+  loadArticleImages,
   renderArticleMarkdown,
+  replaceFailedArticleImages,
   waitForArticleImages,
 } from "../lib/article";
+
+let activePrintOwner = null;
 
 const emit = defineEmits(["ready", "loaded"]);
 const props = defineProps({ initialUrl: { type: String, default: "" } });
@@ -25,26 +32,68 @@ const preparingPrint = ref(false);
 let controller;
 let requestId = 0;
 let active = true;
+let printCleanup = null;
 const previousTitle = document.title;
-const html = computed(() => renderArticleMarkdown(article.value?.markdown));
+const html = computed(() => renderArticleMarkdown(article.value?.markdown, article.value?.source_url));
 const published = computed(() => articleDate(article.value?.published_at));
 
+function handleImageError(event) {
+  const image = event.target;
+  if (!(image instanceof HTMLImageElement)) return;
+  if (image.dataset.articleSrc && image.dataset.articleLoaded !== "true") return;
+  if (image.closest(".article-print-copy")) return;
+  const blobUrl = image.dataset.articleBlobUrl;
+  if (blobUrl) URL.revokeObjectURL(blobUrl);
+  const alt = image.getAttribute("alt")?.trim();
+  if (alt) {
+    const replacement = document.createElement("span");
+    replacement.className = "article-image-alt";
+    replacement.textContent = alt;
+    image.replaceWith(replacement);
+  } else {
+    image.remove();
+  }
+}
+
+async function finishArticleImageLoads(root, id, results = null) {
+  const loaded = await (results || loadArticleImages(root));
+  if (id !== requestId) return;
+  loaded.forEach(({ image, loaded: succeeded }) => {
+    if (succeeded || image.dataset.articleLoaded === "true") return;
+    const blobUrl = image.dataset.articleBlobUrl;
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    const alt = image.getAttribute("alt")?.trim();
+    if (alt) {
+      const replacement = document.createElement("span");
+      replacement.className = "article-image-alt";
+      replacement.textContent = alt;
+      image.replaceWith(replacement);
+    } else image.remove();
+  });
+}
+
 async function load() {
+  printCleanup?.();
   const id = ++requestId;
   controller?.abort();
   controller = new AbortController();
+  const requestController = controller;
+  const requestedUrl = url.value.trim();
   loading.value = true;
   error.value = "";
+  disposeArticleImageUrls(articleDocument.value);
   article.value = null;
   if (active) document.title = previousTitle;
   emit("ready", false);
   try {
-    const response = await fetch("/api/articles/read", {
+    if (id !== requestId) return;
+    const requestArticle = () => ownerFetch("/api/articles/read", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: url.value.trim() }),
-      signal: controller.signal,
+      body: JSON.stringify({ url: requestedUrl }),
+      signal: requestController.signal,
     });
+    const response = await requestArticle();
     const body = await response.json().catch(() => ({}));
     if (!response.ok)
       throw new Error(
@@ -60,6 +109,11 @@ async function load() {
       throw new Error("The full article text was not returned. Please retry.");
     if (id !== requestId) return;
     article.value = body;
+    await nextTick();
+    if (id === requestId) {
+      const root = articleDocument.value;
+      void finishArticleImageLoads(root, id, loadArticleImages(root));
+    }
     if (active) document.title = body.title;
     emit("ready", true);
     emit("loaded", body.source_url);
@@ -76,16 +130,71 @@ async function printArticle() {
   const id = requestId;
   preparingPrint.value = true;
   error.value = "";
-  try {
-    const failed = await waitForArticleImages(articleDocument.value);
-    if (id !== requestId || !active) return;
-    if (failed) {
-      error.value = `${failed} article image${failed === 1 ? "" : "s"} could not load. Reload the article and try printing again.`;
-      return;
+  const printCopy = articleDocument.value?.cloneNode(true);
+  if (!printCopy) { preparingPrint.value = false; return; }
+  printCopy.classList.add("article-print-copy");
+  const printTitle = printCopy.querySelector("#article-title");
+  if (printTitle) {
+    printTitle.id = "article-print-title";
+    printCopy.setAttribute("aria-labelledby", "article-print-title");
+  }
+  const printProse = printCopy.querySelector(".article-prose");
+  if (printProse) {
+    printProse.innerHTML = html.value;
+    const visibleImages = new Map(Array.from(articleDocument.value.querySelectorAll('img[data-article-src][data-article-loaded="true"]')).map(image => [image.dataset.articleSrc, image]));
+    for (const image of printProse.querySelectorAll("img[data-article-src]")) {
+      const sourceImage = visibleImages.get(image.dataset.articleSrc);
+      if (!sourceImage?.dataset.articleBlobUrl) continue;
+      image.dataset.articleBlobUrl = sourceImage.dataset.articleBlobUrl;
+      image.dataset.articleShared = "true";
+      image.src = sourceImage.dataset.articleBlobUrl;
+      image.dataset.articlePrintDecode = "true";
     }
-    window.print();
-  } finally {
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    disposeArticleImageUrls(printCopy);
+    printCopy.remove();
+    if (activePrintOwner === cleanup) {
+      activePrintOwner = null;
+      document.body.classList.remove("printing-article-copy");
+    }
+    if (printCleanup === cleanup) printCleanup = null;
+    window.removeEventListener("afterprint", cleanup);
+    window.clearTimeout(cleanupTimer);
     preparingPrint.value = false;
+  };
+  printCleanup?.();
+  printCleanup = cleanup;
+  activePrintOwner = cleanup;
+  let cleanupTimer;
+  try {
+    const currentRoot = articleDocument.value;
+    if (id !== requestId || !currentRoot) { cleanup(); return; }
+    currentRoot.after(printCopy);
+    for (const image of printCopy.querySelectorAll('img[data-article-print-decode="true"]')) {
+      delete image.dataset.articlePrintDecode;
+      try { await image.decode(); image.dataset.articleLoaded = "true"; }
+      catch { image.dataset.articleLoadFailed = "true"; }
+      if (cleaned || id !== requestId || articleDocument.value !== currentRoot) { cleanup(); return; }
+    }
+    const failed = await waitForArticleImages(printCopy, 30_000);
+    if (cleaned || id !== requestId || !active) { cleanup(); return; }
+    if (failed) {
+      const omitted = replaceFailedArticleImages(printCopy);
+      error.value = `${omitted} article image${omitted === 1 ? " was" : "s were"} omitted from the print copy.`;
+    }
+    if (!printCopy.isConnected) { cleanup(); return; }
+    document.body.classList.add("printing-article-copy");
+    window.addEventListener("afterprint", cleanup, { once: true });
+    cleanupTimer = window.setTimeout(cleanup, 60_000);
+    window.print();
+  } catch (failure) {
+    cleanup();
+    error.value = failure.message || "Unable to prepare the print copy.";
   }
 }
 onMounted(() => {
@@ -96,16 +205,24 @@ onActivated(() => {
   if (article.value) {
     document.title = article.value.title;
     emit("loaded", article.value.source_url);
+    void nextTick(() => {
+      const id = requestId;
+      void finishArticleImageLoads(articleDocument.value, id, loadArticleImages(articleDocument.value));
+    });
   }
 });
 onDeactivated(() => {
   active = false;
+  printCleanup?.();
   document.title = previousTitle;
 });
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  printCleanup?.();
   ++requestId;
   controller?.abort();
+  disposeArticleImageUrls(articleDocument.value);
   if (active) document.title = previousTitle;
+  document.body.classList.remove("printing-article-copy");
 });
 </script>
 
@@ -114,6 +231,7 @@ onUnmounted(() => {
     class="article-reader"
     :class="{ 'has-article': article }"
     aria-labelledby="reader-page-title"
+    @error.capture="handleImageError"
   >
     <section class="reader-controls" aria-label="Article reader controls">
       <h2 id="reader-page-title" class="sr-only">Articles</h2>

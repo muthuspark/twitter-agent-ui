@@ -27,7 +27,7 @@ describe("feed actions", () => {
       expect(options.method).toBe("POST");
       payload = JSON.parse(options.body);
       return { ok: true, json: async () => ({ ok: true, record: { result: { ok: true } } }) };
-    });
+    }, async () => {});
     expect(payload.action).toBe(action);
     expect(payload.tweet_id).toBe("123");
     expect(payload.metadata.source_tweet.text).toBe(tweet.text);
@@ -35,15 +35,15 @@ describe("feed actions", () => {
   });
 
   it("surfaces API errors so the row can be retried", async () => {
-    await expect(submitFeedAction({ id: "1" }, "like", async () => ({ ok: false, json: async () => ({ detail: "Rate limited" }) }))).rejects.toThrow("Rate limited");
+    await expect(submitFeedAction({ id: "1" }, "like", async () => ({ ok: false, json: async () => ({ detail: "Rate limited" }) }), async () => {})).rejects.toThrow("Rate limited");
   });
 
   it("does not report success when the CLI reports failure", async () => {
-    await expect(submitFeedAction({ id: "1" }, "bookmark", async () => ({ ok: true, json: async () => ({ ok: true, record: { result: { ok: false } } }) }))).rejects.toThrow("Unable to bookmark");
+    await expect(submitFeedAction({ id: "1" }, "bookmark", async () => ({ ok: true, json: async () => ({ ok: true, record: { result: { ok: false } } }) }), async () => {})).rejects.toThrow("Unable to bookmark");
   });
 
   it("rejects unsupported actions before sending a request", async () => {
-    await expect(submitFeedAction({ id: "1" }, "delete", () => { throw new Error("Must not run"); })).rejects.toThrow("valid post action");
+    await expect(submitFeedAction({ id: "1" }, "delete", () => { throw new Error("Must not run"); }, async () => {})).rejects.toThrow("valid post action");
   });
 });
 

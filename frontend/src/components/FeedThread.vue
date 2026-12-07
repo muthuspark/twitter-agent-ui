@@ -14,6 +14,7 @@ import { createFeedBlockMatcher } from "../lib/blocklist";
 import { isEnglishFeedPost, mediaAltText, mergeFeedPage, safeMediaUrl } from "../lib/feed";
 import { formatDate, formatMetric } from "../lib/format";
 import { tweetUrl } from "../lib/social";
+import { ownerFetch } from "../lib/ownerSession";
 import ImageLightbox from "./ImageLightbox.vue";
 
 const props = defineProps({
@@ -57,7 +58,7 @@ async function loadMore() {
   try {
     const params = new URLSearchParams({ limit: "20" });
     if (requestedCursor) params.set("cursor", requestedCursor);
-    const response = await fetch(
+    const response = await ownerFetch(
       `/api/feed/thread/${encodeURIComponent(postId)}?${params}`,
       { signal: controller.signal },
     );

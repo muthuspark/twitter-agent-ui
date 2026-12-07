@@ -1,4 +1,5 @@
 <script setup>
+import { ownerFetch, renewOwnerSession } from "../lib/ownerSession";
 import {
   AlertCircle,
   CheckCircle2,
@@ -34,13 +35,18 @@ const discoverCommand = ref([]);
 const lastRefresh = ref("");
 const discoveryNotice = ref("");
 let refreshTimer;
+let activationToken = 0;
+let active = false;
+let refreshInFlight = null;
+let refreshInputs = null;
+let candidateResultVersion = 0;
 
 const enrichedRecommendations = computed(() =>
   normalizeRecommendations(recommendations.value, candidates.value),
 );
 
 async function requestJson(path, payload) {
-  const response = await fetch(path, {
+  const response = await ownerFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -50,38 +56,65 @@ async function requestJson(path, payload) {
   return body;
 }
 
-async function loadPendingCandidates() {
-  const response = await fetch("/api/growth/comment-candidates");
+async function loadPendingCandidates(token = activationToken) {
+  const version = candidateResultVersion;
+  const response = await ownerFetch("/api/growth/comment-candidates");
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.ok !== true) throw new Error(body.detail || "Unable to load comment candidates.");
+  if (!active || token !== activationToken) return;
+  if (version !== candidateResultVersion) return;
   recommendations.value = body.candidates ?? [];
   candidates.value = recommendations.value.map((item) => item.tweet).filter(Boolean);
 }
 
 async function discoverAndAnalyze({ automatic = false } = {}) {
+  if (refreshInFlight) {
+    const pendingToken = activationToken;
+    const joinedRefresh = refreshInFlight;
+    const joinedInputs = refreshInputs;
+    await joinedRefresh;
+    if (refreshInFlight === joinedRefresh) refreshInFlight = null;
+    if (active && activationToken === pendingToken) {
+      try { await loadPendingCandidates(pendingToken); }
+      catch (failure) { if (active && activationToken === pendingToken) error.value = failure.message; }
+      if (active && activationToken === pendingToken && JSON.stringify(joinedInputs) !== JSON.stringify({ query: query.value, max: maxResults.value, profile_focus: profileFocus.value })) await discoverAndAnalyze({ automatic });
+    }
+    return;
+  }
   if (loadingDiscover.value) return;
+  const token = activationToken;
+  const requestedMax = maxResults.value;
+  const inputs = { query: query.value, max: requestedMax, profile_focus: profileFocus.value };
   loadingDiscover.value = true;
   error.value = "";
-  try {
-    const body = await requestJson("/api/growth/comment-candidates/refresh", {
-      query: query.value,
-      max: maxResults.value,
-      profile_focus: profileFocus.value,
-    });
-    recommendations.value = body.candidates ?? [];
-    candidates.value = recommendations.value.map((item) => item.tweet).filter(Boolean);
-    discoveryNotice.value = body.search_source === "home_timeline"
-      ? "X search returned a 404, so these suggestions came from your recent home timeline and were checked against your topic."
-      : "";
-    discoverCommand.value = body.search_source === "home_timeline"
-      ? ["twitter", "feed", "--max", String(maxResults.value)]
-      : ["twitter", "search", body.query || query.value || "rotating topic"];
-    lastRefresh.value = new Date().toLocaleString();
-  } catch (failure) {
-    if (!automatic || !recommendations.value.length) error.value = failure.message;
-  } finally {
-    loadingDiscover.value = false;
-  }
+  const operation = (async () => {
+    try {
+      if (!active || token !== activationToken) return;
+      const body = await requestJson("/api/growth/comment-candidates/refresh", {
+        query: query.value,
+        max: requestedMax,
+        profile_focus: inputs.profile_focus,
+      });
+      if (!active || token !== activationToken) return;
+      recommendations.value = body.candidates ?? [];
+      candidateResultVersion += 1;
+      candidates.value = recommendations.value.map((item) => item.tweet).filter(Boolean);
+      discoveryNotice.value = body.search_source === "home_timeline"
+        ? "X search returned a 404, so these suggestions came from your recent home timeline and were checked against your topic."
+        : "";
+      discoverCommand.value = body.search_source === "home_timeline"
+        ? ["twitter", "feed", "--max", String(requestedMax)]
+        : ["twitter", "search", body.query || query.value || "rotating topic"];
+      lastRefresh.value = new Date().toLocaleString();
+    } catch (failure) {
+      if (active && token === activationToken && (!automatic || !recommendations.value.length)) error.value = failure.message;
+    } finally {
+      loadingDiscover.value = false;
+    }
+  })();
+  refreshInFlight = operation;
+  refreshInputs = inputs;
+  try { await operation; } finally { if (refreshInFlight === operation) refreshInFlight = null; }
 }
 
 async function approve(item) {
@@ -127,7 +160,7 @@ async function toggleAlternatives(item) {
   alternativesLoadingId.value = item.id;
   alternativesErrors.value = { ...alternativesErrors.value, [item.id]: "" };
   try {
-    const response = await fetch(`/api/growth/comment-candidates/${encodeURIComponent(item.id)}/alternatives`, { method: "POST" });
+    const response = await ownerFetch(`/api/growth/comment-candidates/${encodeURIComponent(item.id)}/alternatives`, { method: "POST" });
     const body = await response.json().catch(() => ({}));
     if (!response.ok || body.ok !== true) throw new Error(body.detail || "Unable to generate alternatives.");
     alternativesById.value = { ...alternativesById.value, [item.id]: body.alternatives ?? [] };
@@ -160,23 +193,29 @@ async function reject(item) {
   }
 }
 
-async function loadHistory() {
-  const response = await fetch("/api/growth/history");
+async function loadHistory(token = activationToken) {
+  const response = await ownerFetch("/api/growth/history");
   const body = await response.json().catch(() => ({}));
-  if (response.ok) history.value = body.history ?? [];
+  if (response.ok && active && token === activationToken) history.value = body.history ?? [];
 }
 
 async function activateCandidates() {
+  active = true;
+  const token = ++activationToken;
   try {
-    await Promise.all([loadPendingCandidates(), loadHistory()]);
+    await Promise.all([loadPendingCandidates(token), loadHistory(token)]);
   } catch (failure) {
-    error.value = failure.message;
+    if (active && token === activationToken) error.value = failure.message;
   }
+  if (!active || token !== activationToken) return;
   await discoverAndAnalyze({ automatic: true });
+  if (!active || token !== activationToken) return;
   refreshTimer = window.setInterval(() => discoverAndAnalyze({ automatic: true }), 60 * 60 * 1000);
 }
 
 function deactivateCandidates() {
+  active = false;
+  activationToken += 1;
   window.clearInterval(refreshTimer);
   refreshTimer = undefined;
 }

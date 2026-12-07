@@ -787,7 +787,7 @@ summary:focus-visible {
   --z-sticky: 10;
 }
 
-.settings-view {
+.manuscript-shell > main.settings-view {
   width: min(100%, 52rem);
   margin-inline: auto;
   padding: 2.25rem var(--feed-gutter) 4rem;
@@ -813,6 +813,10 @@ summary:focus-visible {
 .settings-form input { min-height: 2.625rem; padding: 0.55rem 0.7rem; border: 1px solid var(--rule-strong); background: var(--paper); color: var(--ink); }
 .settings-security-note { margin-top: 0.4rem; }
 .settings-actions { display: flex; justify-content: flex-end; margin-top: 0.35rem; }
+.owner-login { display: grid; min-height: 100dvh; place-items: center; padding: 1.5rem; }
+.owner-login-card { display: grid; gap: 0.85rem; width: min(100%, 28rem); padding: 1.5rem; border: 1px solid var(--rule); background: var(--paper); }
+.owner-login-card h1, .owner-login-card p { margin: 0; }
+.owner-login-card input { width: 100%; min-height: 2.75rem; padding: 0.5rem 0.75rem; border: 1px solid var(--rule); background: white; }
 .settings-message { margin: 0.25rem 0 0; font-size: 0.8125rem; }
 .settings-message.is-error { color: var(--danger); }
 .settings-message.is-success { color: var(--success); }
@@ -824,7 +828,18 @@ summary:focus-visible {
   background: var(--paper);
 }
 
+@media screen {
+  .article-print-copy { display: none !important; }
+}
+
 @media print {
+  body.printing-article-copy .article-document:not(.article-print-copy) {
+    display: none !important;
+  }
+  .article-print-copy { display: none !important; }
+  body.printing-article-copy .article-print-copy {
+    display: block !important;
+  }
   .back-to-top {
     display: none !important;
   }
@@ -867,7 +882,7 @@ summary:focus-visible {
   .feed-post { padding-inline: 0.5rem; }
   .feed-clickable-post { padding-inline: var(--feed-gutter); }
   .feed-post-metrics { gap: 0.75rem; }
-  .settings-view { padding-top: 1.5rem; }
+  .manuscript-shell > main.settings-view { padding-top: 1.5rem; }
   .settings-heading, .settings-card-heading { flex-direction: column; }
   .settings-status { align-self: flex-start; }
   .settings-card { padding: 1rem; }

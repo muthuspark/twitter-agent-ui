@@ -47,7 +47,7 @@ def test_uses_action_time_for_old_posts_saved_recently_and_excludes_stale_action
         record = store.record_action(
             recommendation_id=None, action=action, tweet_id=post_id,
             comment_text="", status=status, command=[], result={},
-            metadata={"source_tweet": {"text": "An old post I saved today", "createdAtISO": "2020-01-01T00:00:00Z"}},
+            metadata={"source_tweet": {"text": "An old post I saved today", "createdAtISO": "2020-01-01T00:00:00Z"}, "account_id": "test-account-id"},
         )
         with store._connect() as connection:
             connection.execute("update actions set created_at = ? where id = ?", ((NOW - timedelta(hours=hours)).isoformat(), record["id"]))
@@ -55,7 +55,7 @@ def test_uses_action_time_for_old_posts_saved_recently_and_excludes_stale_action
     def unavailable(**kwargs):
         raise CliExecutionError("Unavailable")
 
-    context = collect_interest_context(store, unavailable, unavailable, now=NOW)
+    context = collect_interest_context(store, unavailable, unavailable, now=NOW, account_id="test-account-id")
     assert [item["id"] for item in context["likes"]] == ["liked"]
     assert [item["id"] for item in context["bookmarks"]] == ["saved"]
     assert context["bookmarks"][0]["timestamp_basis"] == "action_time"

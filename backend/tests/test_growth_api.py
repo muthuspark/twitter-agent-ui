@@ -12,7 +12,7 @@ def essay_draft(kwargs):
             "source_ids": [kwargs["research_sources"][0]["id"]]}
 
 
-def test_bookmark_executes_cli_and_records_history(monkeypatch, tmp_path):
+def test_bookmark_executes_cli_and_records_history(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -23,7 +23,7 @@ def test_bookmark_executes_cli_and_records_history(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
     response = client.post("/api/growth/approve", json={"action": "bookmark", "tweet_id": "123"})
 
     assert response.status_code == 200
@@ -36,7 +36,7 @@ def test_bookmark_executes_cli_and_records_history(monkeypatch, tmp_path):
     assert len(store.history()) == 1
 
 
-def test_growth_discover_returns_candidates(monkeypatch):
+def test_growth_discover_returns_candidates(monkeypatch, owner_client):
     from app import main
 
     def fake_run(query, limit):
@@ -57,7 +57,7 @@ def test_growth_discover_returns_candidates(monkeypatch):
         )
 
     monkeypatch.setattr(main, "search_tweets", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post("/api/growth/discover", json={"query": "AI agents startups", "max": 2})
 
@@ -67,7 +67,7 @@ def test_growth_discover_returns_candidates(monkeypatch):
     assert body["candidates"][0]["id"] == "123"
 
 
-def test_growth_discover_uses_random_jovis_query_when_query_is_empty(monkeypatch):
+def test_growth_discover_uses_random_jovis_query_when_query_is_empty(monkeypatch, owner_client):
     from app import main
 
     monkeypatch.setattr(main, "resolve_search_query", lambda query: "data team bottleneck")
@@ -80,7 +80,7 @@ def test_growth_discover_uses_random_jovis_query_when_query_is_empty(monkeypatch
         )
 
     monkeypatch.setattr(main, "search_tweets", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post("/api/growth/discover", json={"query": "", "max": 2})
 
@@ -88,7 +88,7 @@ def test_growth_discover_uses_random_jovis_query_when_query_is_empty(monkeypatch
     assert response.json()["command"] == ["twitter", "search", "data team bottleneck", "--max", "2", "--json"]
 
 
-def test_growth_discover_excludes_already_commented_posts(monkeypatch, tmp_path):
+def test_growth_discover_excludes_already_commented_posts(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -126,7 +126,7 @@ def test_growth_discover_excludes_already_commented_posts(monkeypatch, tmp_path)
 
     monkeypatch.setattr(main, "search_tweets", fake_run)
     monkeypatch.setattr(main, "get_growth_store", lambda: store)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post("/api/growth/discover", json={"query": "AI agents", "max": 2})
 
@@ -134,7 +134,7 @@ def test_growth_discover_excludes_already_commented_posts(monkeypatch, tmp_path)
     assert [candidate["id"] for candidate in response.json()["candidates"]] == ["fresh"]
 
 
-def test_growth_analyze_saves_recommendations(monkeypatch, tmp_path):
+def test_growth_analyze_saves_recommendations(monkeypatch, tmp_path, owner_client):
     from app import main
 
     def fake_store():
@@ -157,7 +157,7 @@ def test_growth_analyze_saves_recommendations(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "get_growth_store", fake_store)
     monkeypatch.setattr(main, "analyze_candidates", fake_analyze)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/analyze",
@@ -173,7 +173,7 @@ def test_growth_analyze_saves_recommendations(monkeypatch, tmp_path):
     assert recommendation["action"] == "like"
 
 
-def test_growth_approve_executes_single_action(monkeypatch, tmp_path):
+def test_growth_approve_executes_single_action(monkeypatch, tmp_path, owner_client):
     from app import main
 
     def fake_store():
@@ -190,7 +190,7 @@ def test_growth_approve_executes_single_action(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "get_growth_store", fake_store)
     monkeypatch.setattr(main, "run_growth_action", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/approve",
@@ -208,7 +208,7 @@ def test_growth_approve_executes_single_action(monkeypatch, tmp_path):
     assert body["record"]["command"] == ["twitter", "reply", "123", "Useful point", "--json"]
 
 
-def test_growth_approve_records_source_metadata(monkeypatch, tmp_path):
+def test_growth_approve_records_source_metadata(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -218,7 +218,7 @@ def test_growth_approve_records_source_metadata(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "get_growth_store", lambda: store)
     monkeypatch.setattr(main, "run_growth_action", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/approve",
@@ -241,7 +241,7 @@ def test_growth_approve_records_source_metadata(monkeypatch, tmp_path):
     assert history[0]["metadata"]["comment_drafts"] == ["Useful point", "Alternative", "Third"]
 
 
-def test_growth_analyze_receives_preference_memory(monkeypatch, tmp_path):
+def test_growth_analyze_receives_preference_memory(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -272,7 +272,7 @@ def test_growth_analyze_receives_preference_memory(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "get_growth_store", lambda: store)
     monkeypatch.setattr(main, "analyze_candidates", fake_analyze)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/analyze",
@@ -286,7 +286,7 @@ def test_growth_analyze_receives_preference_memory(monkeypatch, tmp_path):
     assert "Evals are the bottleneck" in captured["memory"]["summary"]
 
 
-def test_growth_approve_skip_records_without_cli_execution(monkeypatch, tmp_path):
+def test_growth_approve_skip_records_without_cli_execution(monkeypatch, tmp_path, owner_client):
     from app import main
 
     def fake_store():
@@ -297,7 +297,7 @@ def test_growth_approve_skip_records_without_cli_execution(monkeypatch, tmp_path
 
     monkeypatch.setattr(main, "get_growth_store", fake_store)
     monkeypatch.setattr(main, "run_growth_action", fail_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/approve",
@@ -311,7 +311,7 @@ def test_growth_approve_skip_records_without_cli_execution(monkeypatch, tmp_path
     assert body["record"]["result"] == {"ok": True, "skipped": True}
 
 
-def test_post_ideas_returns_generated_ideas(monkeypatch, tmp_path):
+def test_post_ideas_returns_generated_ideas(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -340,7 +340,7 @@ def test_post_ideas_returns_generated_ideas(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "generate_post_ideas", fake_generate)
     monkeypatch.setattr(main, "fetch_recent_liked_posts", lambda **kwargs: [{"id": "liked-1", "text": "CRM answers should be instant", "createdAtISO": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}])
     monkeypatch.setattr(main, "fetch_recent_bookmarked_posts", lambda **kwargs: [{"id": "saved-1", "text": "A useful saved post", "createdAtISO": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}])
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/posts/ideas",
@@ -354,7 +354,7 @@ def test_post_ideas_returns_generated_ideas(monkeypatch, tmp_path):
     assert "posts published" in response.json()["context_warning"]
 
 
-def test_approve_post_executes_post_and_records_history(monkeypatch, tmp_path):
+def test_approve_post_executes_post_and_records_history(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -365,7 +365,7 @@ def test_approve_post_executes_post_and_records_history(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "get_growth_store", lambda: store)
     monkeypatch.setattr(main, "run_post_action", fake_run)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/posts/approve",
@@ -383,14 +383,14 @@ def test_approve_post_executes_post_and_records_history(monkeypatch, tmp_path):
     assert record["metadata"]["post_idea"]["title"] == "CRM answers"
 
 
-def test_growth_reject_records_without_cli_execution(monkeypatch, tmp_path):
+def test_growth_reject_records_without_cli_execution(monkeypatch, tmp_path, owner_client):
     from app import main
 
     def fake_store():
         return main.GrowthStore(tmp_path / "growth.sqlite3")
 
     monkeypatch.setattr(main, "get_growth_store", fake_store)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.post(
         "/api/growth/reject",
@@ -407,7 +407,7 @@ def test_growth_reject_records_without_cli_execution(monkeypatch, tmp_path):
     assert fake_store().history()[0]["metadata"]["source_tweet"]["text"] == "Rejected source"
 
 
-def test_growth_history_returns_records(monkeypatch, tmp_path):
+def test_growth_history_returns_records(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -422,7 +422,7 @@ def test_growth_history_returns_records(monkeypatch, tmp_path):
     )
 
     monkeypatch.setattr(main, "get_growth_store", lambda: store)
-    client = TestClient(main.app)
+    client = owner_client
 
     response = client.get("/api/growth/history")
 
@@ -430,7 +430,7 @@ def test_growth_history_returns_records(monkeypatch, tmp_path):
     assert response.json()["history"][0]["tweet_id"] == "123"
 
 
-def test_post_ideas_uses_local_likes_when_x_is_unavailable(monkeypatch, tmp_path):
+def test_post_ideas_uses_local_likes_when_x_is_unavailable(monkeypatch, tmp_path, owner_client):
     from app import main
     from app.twitter_cli import CliExecutionError
 
@@ -439,7 +439,7 @@ def test_post_ideas_uses_local_likes_when_x_is_unavailable(monkeypatch, tmp_path
         store.record_action(
             recommendation_id=None, action=action, tweet_id=tweet_id,
             comment_text="", status=status, command=[], result={},
-            metadata={"source_tweet": {"text": "Useful local post"}},
+            metadata={"source_tweet": {"text": "Useful local post"}, "account_id": "test-account-id"},
         )
 
     def fail_fetch(**kwargs):
@@ -455,13 +455,13 @@ def test_post_ideas_uses_local_likes_when_x_is_unavailable(monkeypatch, tmp_path
     monkeypatch.setattr(main, "fetch_recent_liked_posts", fail_fetch)
     monkeypatch.setattr(main, "fetch_recent_bookmarked_posts", fail_fetch)
     monkeypatch.setattr(main, "generate_post_ideas", fake_generate)
-    response = TestClient(main.app).post("/api/posts/ideas", json={"source_mode": "interests"})
+    response = owner_client.post("/api/posts/ideas", json={"source_mode": "interests"})
     assert response.status_code == 200
     assert response.json()["liked_posts_used"] == 1
     assert response.json()["likes_warning"]
 
 
-def test_post_ideas_handles_empty_and_duplicate_likes(monkeypatch, tmp_path):
+def test_post_ideas_handles_empty_and_duplicate_likes(monkeypatch, tmp_path, owner_client):
     from app import main
 
     store = main.GrowthStore(tmp_path / "growth.sqlite3")
@@ -469,7 +469,7 @@ def test_post_ideas_handles_empty_and_duplicate_likes(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "generate_post_ideas", lambda *args, **kwargs: [essay_draft(kwargs)])
     monkeypatch.setattr(main, "fetch_recent_liked_posts", lambda **kwargs: [])
     monkeypatch.setattr(main, "fetch_recent_bookmarked_posts", lambda **kwargs: [])
-    client = TestClient(main.app)
+    client = owner_client
     assert client.post("/api/posts/ideas", json={"source_mode": "interests"}).status_code == 422
     monkeypatch.setattr(main, "fetch_recent_liked_posts", lambda **kwargs: [{"id": "123", "text": "Useful", "createdAtISO": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}] * 2)
     body = client.post("/api/posts/ideas", json={"source_mode": "interests"}).json()
@@ -477,7 +477,7 @@ def test_post_ideas_handles_empty_and_duplicate_likes(monkeypatch, tmp_path):
     assert "posts published" in body["context_warning"]
 
 
-def test_post_ideas_explicit_interests_counts_overlapping_sources_once(monkeypatch, tmp_path):
+def test_post_ideas_explicit_interests_counts_overlapping_sources_once(monkeypatch, tmp_path, owner_client):
     from app import main
 
     source = {"id": "same", "text": "Automating work in a one-person workshop", "createdAtISO": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
@@ -493,14 +493,14 @@ def test_post_ideas_explicit_interests_counts_overlapping_sources_once(monkeypat
         return [essay_draft(kwargs)]
 
     monkeypatch.setattr(main, "generate_post_ideas", generate)
-    response = TestClient(main.app).post("/api/posts/ideas", json={"source_mode": "interests"})
+    response = owner_client.post("/api/posts/ideas", json={"source_mode": "interests"})
     assert response.status_code == 200
     assert response.json()["liked_posts_used"] == 1
     assert response.json()["bookmarked_posts_used"] == 1
     assert response.json()["unique_posts_used"] == 1
 
 
-def test_post_ideas_does_not_generate_without_recent_context(monkeypatch, tmp_path):
+def test_post_ideas_does_not_generate_without_recent_context(monkeypatch, tmp_path, owner_client):
     from app import main
 
     monkeypatch.setattr(main, "get_growth_store", lambda: main.GrowthStore(tmp_path / "growth.sqlite3"))
@@ -511,31 +511,31 @@ def test_post_ideas_does_not_generate_without_recent_context(monkeypatch, tmp_pa
         pytest.fail("Generation should not run without interest context")
 
     monkeypatch.setattr(main, "generate_post_ideas", unexpected)
-    response = TestClient(main.app).post("/api/posts/ideas", json={"source_mode": "interests", "themes": "Generic AI content"})
+    response = owner_client.post("/api/posts/ideas", json={"source_mode": "interests", "themes": "Generic AI content"})
     assert response.status_code == 422
 
 
-def test_image_generation_routes_are_removed():
+def test_image_generation_routes_are_removed(owner_client):
     from app import main
-    client = TestClient(main.app)
+    client = owner_client
     assert client.post('/api/posts/images', json={'post_text': 'Draft'}).status_code == 404
     assert client.get('/api/posts/images/' + 'a' * 32).status_code == 404
     assert client.get('/api/posts/images/' + 'a' * 32 + '/file').status_code == 404
 
 
-def test_legacy_image_request_does_not_silently_publish_text(monkeypatch):
+def test_legacy_image_request_does_not_silently_publish_text(monkeypatch, owner_client):
     from app import main
     def unexpected(*args, **kwargs):
         raise AssertionError('An obsolete attachment request must not publish a post')
     monkeypatch.setattr(main, 'run_post_action', unexpected)
-    response = TestClient(main.app).post('/api/posts/approve', json={
+    response = owner_client.post('/api/posts/approve', json={
         'post_text': 'Draft from an older browser tab', 'image_id': 'a' * 32,
     })
     assert response.status_code == 422
     assert 'no longer supported' in response.json()['detail']
 
 
-def test_text_post_with_cookie_progress_records_success_once(monkeypatch, tmp_path):
+def test_text_post_with_cookie_progress_records_success_once(monkeypatch, tmp_path, owner_client):
     from app import main
     store = main.GrowthStore(tmp_path / 'growth.sqlite3')
     monkeypatch.setattr(main, 'get_growth_store', lambda: store)
@@ -546,7 +546,7 @@ def test_text_post_with_cookie_progress_records_success_once(monkeypatch, tmp_pa
         return subprocess.CompletedProcess(command, 0,
             'Getting Twitter cookies...\n' + json.dumps({'ok': True, 'data': [{'id': '123', 'status': 'success'}]}), '')
     monkeypatch.setattr(subprocess, 'run', run)
-    response = TestClient(main.app).post('/api/posts/approve', json={'post_text': 'Approved post'})
+    response = owner_client.post('/api/posts/approve', json={'post_text': 'Approved post'})
     assert response.status_code == 200
     assert response.json()['record']['tweet_id'] == '123'
     assert len(calls) == len(store.history()) == 1

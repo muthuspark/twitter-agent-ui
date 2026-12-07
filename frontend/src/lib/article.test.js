@@ -24,10 +24,15 @@ describe("article rendering", () => {
     expect(html).toContain('href="https://x.com/someone"');
     expect(html).toContain('rel="noopener noreferrer"');expect(html).toContain('target="_blank"');
   });
-  it("renders HTTPS images and never fetches local or insecure images", () => {
-    expect(renderArticleMarkdown('![Photo](https://pbs.twimg.com/media/example.jpg)')).toContain('<img');
+  it("proxies external images and resolves relative image URLs against the article", () => {
+    expect(renderArticleMarkdown('![Photo](https://pbs.twimg.com/media/example.jpg)')).toContain('/api/articles/image?url=');
     expect(renderArticleMarkdown('![Photo](file:///etc/passwd)')).not.toContain('<img');
-    expect(renderArticleMarkdown('![Photo](http://example.com/image.png)')).not.toContain('<img');
+    const httpImage = renderArticleMarkdown('![Photo](http://example.com/image.png)');
+    expect(httpImage).toContain('<img');
+    expect(httpImage).toContain('url=http%3A%2F%2Fexample.com%2Fimage.png');
+    expect(renderArticleMarkdown('![Photo](../image.png)', 'https://publisher.example/article/page')).toContain(
+      'url=https%3A%2F%2Fpublisher.example%2Fimage.png',
+    );
   });
   it("does not truncate long articles or invent dates", () => {
     const text='Paragraph.\n\n'.repeat(2000)+'THE FINAL PARAGRAPH';
